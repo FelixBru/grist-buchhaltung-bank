@@ -21,10 +21,12 @@
     { name: 'Pruefen', title: 'Prüfen', type: 'Bool' },
     { name: 'Checked', title: 'Checked', type: 'Bool' },
     { name: 'Buchungstext', title: 'Buchungstext', type: 'Text' },
-    { name: 'Splits', title: 'Splits (Referenzliste)', type: 'Any',
-      description: 'Referenzliste auf die Splits der Transaktion, z. B. "Splits".' },
-    { name: 'BankSplitId', title: 'Bank-Split-ID', type: 'Any',
-      description: 'ID des Bank-Splits, z. B. "bank_split_id".' },
+    { name: 'Notiz', title: 'Notiz', type: 'Text', optional: true,
+      description: 'Freitext-Notiz zur Transaktion, z. B. "Notiz".' },
+    { name: 'Splits', title: 'Splits (Referenzliste)', type: 'Any', optional: true,
+      description: 'Referenzliste auf die Splits der Transaktion, z. B. "Splits". Ohne Zuordnung liest das Widget die Splits-Tabelle.' },
+    { name: 'BankSplitId', title: 'Bank-Split-ID', type: 'Any', optional: true,
+      description: 'ID des Bank-Splits, z. B. "bank_split_id". Ohne Zuordnung wird "is_bank_split" in Splits verwendet.' },
     { name: 'Gegenkonto', title: 'Gegenkonto (Anzeige)', type: 'Any', optional: true,
       description: 'Text mit dem Namen des Gegenkontos, z. B. "Gegenkonto".' },
   ];
@@ -37,6 +39,7 @@
     splitsAccountCol: 'Account',
     splitsAmountCol: 'Betrag',
     splitsSignedAmountCol: 'Signed_Betrag',
+    splitsIsBankCol: 'is_bank_split',
     accountsTable: 'Accounts',
     accountsNameCol: 'Kompletter_Name',
     accountsReadonlyCol: 'Schreibgeschutzt',
@@ -53,6 +56,7 @@
     { key: 'splitsAccountCol', label: 'Spalte Konto (Referenz)' },
     { key: 'splitsAmountCol', label: 'Spalte Betrag' },
     { key: 'splitsSignedAmountCol', label: 'Spalte Betrag mit Vorzeichen' },
+    { key: 'splitsIsBankCol', label: 'Spalte „ist Bank-Split“ (Ersatz für Bank-Split-ID)' },
     { heading: 'Konten' },
     { key: 'accountsTable', label: 'Tabelle' },
     { key: 'accountsNameCol', label: 'Spalte Anzeigename' },
@@ -63,6 +67,7 @@
 
   const MAX_LIST_ITEMS = 50;
   const ACCOUNTS_MAX_AGE_MS = 60 * 1000;
+  const SPLITS_REFRESH_DELAY_MS = 400;
 
   // ---------------------------------------------------------------------------
   // Zustand
@@ -76,12 +81,20 @@
     current: null,        // angezeigte Transaktion
     lastIndex: 0,         // letzte bekannte Position von current in records …
     lastIndexFor: null,   // … und zu welcher Transaktion sie gehört
-    accounts: [],
+    accounts: [],             // wählbare Konten (ohne schreibgeschützte)
+    allAccountsById: new Map(),
     accountsLoadedAt: 0,
     accountsLoading: null,
+    // Splits-Cache: damit das hinterlegte Gegenkonto auch ohne optionale Zuordnung angezeigt wird
+    splitsById: new Map(),    // id -> { tx, account, isBank }
+    splitsByTx: new Map(),    // Transaktions-ID -> [Split-IDs]
+    splitsLoaded: false,
+    splitsLoading: null,
+    splitsTimer: null,
     // Eingaben
-    original: { rn: '', gk: '' },
+    original: { rn: '', notiz: '', gk: '' },
     rnDirty: false,
+    notizDirty: false,
     gkDirty: false,
     selected: null,       // im Dropdown gewähltes Konto
     // Dropdown
@@ -96,6 +109,8 @@
     app: $('app'),
     datum: $('datum'),
     rn: $('rechnungsnr'),
+    notiz: $('notiz'),
+    notizWrap: $('notiz-wrap'),
     counter: $('counter'),
     betrag: $('betrag'),
     pruefen: $('pruefen'),
@@ -130,6 +145,9 @@
   }
 
   function toIdList(v) {
+    if (typeof v === 'string' && v.trim().startsWith('[')) {
+      try { v = JSON.parse(v); } catch (e) { return []; }
+    }
     if (!Array.isArray(v)) return [];
     const arr = v[0] === 'L' ? v.slice(1) : v;
     return arr.filter((n) => typeof n === 'number' && n > 0);
@@ -218,26 +236,41 @@
   function toTx(raw) {
     const m = state.mappings || {};
     const v = (name) => (m[name] ? raw[m[name]] : undefined);
-    const splits = toIdList(v('Splits'));
-    const bankId = Number(v('BankSplitId')) || 0;
+    let splits = toIdList(v('Splits'));
+    const fromRef = splits.length > 0;
+    if (!fromRef && state.splitsByTx.has(raw.id)) splits = state.splitsByTx.get(raw.id);
+    let bankId = Number(v('BankSplitId')) || 0;
+    if (!bankId) {
+      const b = splits.find((id) => state.splitsById.get(id) && state.splitsById.get(id).isBank);
+      if (b) bankId = b;
+    }
     return {
       id: raw.id,
       datum: v('Datum'),
       rn: str(v('Rechnungsnummer')),
+      notiz: str(v('Notiz')),
       betrag: v('Betrag'),
       pruefen: !!v('Pruefen'),
       checked: !!v('Checked'),
       text: str(v('Buchungstext')),
       gegenkonto: str(v('Gegenkonto')),
       splits,
+      fromRef,
       bankId,
       counters: splits.filter((id) => id !== bankId),
     };
   }
 
-  // Text, der im Feld Gegenkonto stehen soll.
+  // Name des hinterlegten Gegenkontos (nur bei genau einem Gegen-Split), sonst ''.
+  // Quelle 1: Splits-Cache + Kontenliste (genau der Name aus der Auswahlliste).
+  // Quelle 2: zugeordnete Anzeige-Spalte "Gegenkonto".
   function gkDisplay(tx) {
-    return tx.counters.length === 1 ? tx.gegenkonto : '';
+    if (tx.counters.length !== 1) return '';
+    const split = state.splitsById.get(tx.counters[0]);
+    const acc = split && state.allAccountsById.get(split.account);
+    if (acc) return acc.name;
+    if (tx.gegenkonto && !/^\d+ Gegenkonten$/.test(tx.gegenkonto)) return tx.gegenkonto.trim();
+    return '';
   }
 
   function updateCounter() {
@@ -261,11 +294,13 @@
     els.gk.disabled = multi;
     els.gk.placeholder = multi
       ? `${tx.counters.length} Gegenkonten – bitte in der Splits-Tabelle bearbeiten`
-      : (tx.counters.length === 1 && !tx.gegenkonto ? '1 Gegenkonto vorhanden – tippen zum Ändern' : 'Konto suchen …');
+      : (tx.counters.length === 1 && !gkDisplay(tx) && !(state.splitsLoaded && state.accountsLoadedAt)
+        ? 'Gegenkonto wird geladen …' : 'Konto suchen …');
 
     if (isNew) {
       closeList();
       state.rnDirty = false;
+      state.notizDirty = false;
       state.gkDirty = false;
       state.selected = null;
       els.gk.classList.remove('invalid');
@@ -275,14 +310,40 @@
       state.original.rn = tx.rn;
       if (els.rn.value !== tx.rn) els.rn.value = tx.rn;
     }
+    const hasNotiz = notizMapped();
+    els.notiz.disabled = !hasNotiz;
+    els.notiz.placeholder = hasNotiz ? '' : 'Spalte „Notiz“ im Panel zuordnen';
+    if (!state.notizDirty) {
+      const n = hasNotiz ? tx.notiz : '';
+      state.original.notiz = n;
+      if (els.notiz.value !== n) els.notiz.value = n;
+    }
     if (!state.gkDirty) {
       const g = gkDisplay(tx);
       state.original.gk = g;
-      if (els.gk.value !== g) els.gk.value = g;
+      if (els.gk.value !== g) {
+        els.gk.value = g;
+        // Nachgeladener Name: markiert lassen, damit Tippen ihn ersetzt statt anzuhängen.
+        if (document.activeElement === els.gk) els.gk.select();
+      }
     }
     updateCounter();
     showApp();
     if (isNew) focusDefault();
+  }
+
+  function notizMapped() {
+    return !!(state.mappings && state.mappings.Notiz);
+  }
+
+  // Tab-Reihenfolge: Gegenkonto → Rechnungsnummer → Notiz → (von vorn). Gesperrte Felder werden übersprungen.
+  function focusCycle(from, direction) {
+    const order = [els.gk, els.rn, els.notiz].filter((el) => !el.disabled);
+    if (!order.length) return;
+    const i = order.indexOf(from);
+    const next = order[((i < 0 ? 0 : i + direction) + order.length) % order.length];
+    next.focus();
+    next.select();
   }
 
   function focusDefault() {
@@ -307,7 +368,7 @@
         const names = col(c.accountsNameCol), ro = col(c.accountsReadonlyCol),
           sign = d[c.accountsSignCol], usage = col(c.accountsUsageCol);
         if (!d[c.accountsNameCol]) throw new UserError(`Spalte „${c.accountsNameCol}“ in „${c.accountsTable}“ nicht gefunden.`);
-        state.accounts = d.id.map((id, i) => {
+        const all = d.id.map((id, i) => {
           const name = str(names[i]).trim();
           return {
             id,
@@ -317,8 +378,11 @@
             sign: sign ? sign[i] : undefined,
             usage: toIdList(usage[i]).length,
           };
-        }).filter((a) => a.name && !a.readonly);
+        }).filter((a) => a.name);
+        state.allAccountsById = new Map(all.map((a) => [a.id, a]));
+        state.accounts = all.filter((a) => !a.readonly);
         state.accountsLoadedAt = Date.now();
+        rerenderCurrent();
       } catch (e) {
         setStatus('Konten konnten nicht geladen werden: ' + e.message, 'error');
       } finally {
@@ -326,6 +390,64 @@
       }
     })();
     return state.accountsLoading;
+  }
+
+  // Lädt Transaktion, Konto und Bank-Kennzeichen aller Splits.
+  async function loadSplits() {
+    if (state.splitsLoading) return state.splitsLoading;
+    const c = state.config;
+    state.splitsLoading = (async () => {
+      try {
+        const d = await grist.docApi.fetchTable(c.splitsTable);
+        const txCol = d[c.splitsTransactionCol], accCol = d[c.splitsAccountCol];
+        if (!txCol || !accCol) throw new UserError(`Spalten „${c.splitsTransactionCol}“/„${c.splitsAccountCol}“ in „${c.splitsTable}“ nicht gefunden.`);
+        const bankCol = (c.splitsIsBankCol && d[c.splitsIsBankCol]) || [];
+        const byId = new Map(), byTx = new Map();
+        d.id.forEach((id, i) => {
+          const tx = txCol[i];
+          byId.set(id, { tx, account: accCol[i], isBank: !!bankCol[i] });
+          if (tx) {
+            if (!byTx.has(tx)) byTx.set(tx, []);
+            byTx.get(tx).push(id);
+          }
+        });
+        state.splitsById = byId;
+        state.splitsByTx = byTx;
+        state.splitsLoaded = true;
+        rerenderCurrent();
+      } catch (e) {
+        setStatus('Splits konnten nicht geladen werden: ' + e.message, 'error');
+      } finally {
+        state.splitsLoading = null;
+      }
+    })();
+    return state.splitsLoading;
+  }
+
+  function scheduleSplitsRefresh(delay = SPLITS_REFRESH_DELAY_MS) {
+    clearTimeout(state.splitsTimer);
+    state.splitsTimer = setTimeout(loadSplits, delay);
+  }
+
+  // Aktuelle Transaktion mit frischen Cache-Daten neu anzeigen (Eingaben bleiben unberührt).
+  function rerenderCurrent() {
+    if (!state.current || state.busy) return;
+    const fresh = state.records.find((r) => r.id === state.current.id);
+    // Rohdaten neu auswerten, damit Cache-Fallbacks greifen
+    render(fresh ? reTx(fresh) : reTx(state.current), false);
+  }
+
+  // Wertet eine bereits umgewandelte Transaktion mit dem aktuellen Cache neu aus.
+  function reTx(tx) {
+    if (tx.fromRef) {
+      if (tx.bankId) return tx;
+      const b = tx.splits.find((id) => state.splitsById.get(id) && state.splitsById.get(id).isBank);
+      return b ? { ...tx, bankId: b, counters: tx.splits.filter((id) => id !== b) } : tx;
+    }
+    const splits = state.splitsByTx.get(tx.id) || [];
+    let bankId = tx.bankId;
+    if (!bankId) bankId = splits.find((id) => state.splitsById.get(id) && state.splitsById.get(id).isBank) || 0;
+    return { ...tx, splits, bankId, counters: splits.filter((id) => id !== bankId) };
   }
 
   function byUsage(a, b) {
@@ -441,13 +563,15 @@
   // ---------------------------------------------------------------------------
 
   function isDirty() {
-    return state.rnDirty || state.gkDirty;
+    return state.rnDirty || state.notizDirty || state.gkDirty;
   }
 
   function snapshot() {
     return {
       rnDirty: state.rnDirty,
       rn: els.rn.value,
+      notizDirty: state.notizDirty && notizMapped(),
+      notiz: els.notiz.value,
       gkDirty: state.gkDirty,
       gk: els.gk.value.trim(),
       selected: state.selected,
@@ -486,9 +610,18 @@
   async function commit(tx, snap, { strict }) {
     const c = state.config, m = state.mappings;
     const actions = [];
+    // Kam die Split-Liste nicht aus Grist selbst, vor dem Schreiben frisch laden,
+    // damit nie versehentlich ein zusätzlicher Split angelegt wird.
+    if (!tx.fromRef && snap.gkDirty) {
+      await loadSplits();
+      tx = reTx(tx);
+    }
 
-    if (snap.rnDirty && snap.rn !== tx.rn) {
-      actions.push(['UpdateRecord', state.txTable, tx.id, { [m.Rechnungsnummer]: snap.rn }]);
+    const txFields = {};
+    if (snap.rnDirty && snap.rn !== tx.rn) txFields[m.Rechnungsnummer] = snap.rn;
+    if (snap.notizDirty && snap.notiz !== tx.notiz) txFields[m.Notiz] = snap.notiz;
+    if (Object.keys(txFields).length) {
+      actions.push(['UpdateRecord', state.txTable, tx.id, txFields]);
     }
 
     const res = resolveAccount(snap);
@@ -514,27 +647,34 @@
       // Mehrere Gegen-Splits: Feld ist gesperrt, hier passiert nichts.
     }
 
-    if (actions.length) await grist.docApi.applyUserActions(actions);
+    if (actions.length) {
+      await grist.docApi.applyUserActions(actions);
+      scheduleSplitsRefresh(0);
+    }
     return actions.length;
   }
 
-  function nextRecord(tx) {
+  // direction: +1 = nächste, -1 = vorherige Transaktion
+  function neighbourRecord(tx, direction) {
     const idx = state.records.findIndex((r) => r.id === tx.id);
-    if (idx >= 0) return state.records[idx + 1] || null;
-    // Aktuelle Transaktion ist gerade aus der Liste gefallen: die nachgerückte nehmen.
-    if (state.lastIndexFor === tx.id) return state.records[state.lastIndex] || null;
+    if (idx >= 0) return state.records[idx + direction] || null;
+    // Aktuelle Transaktion ist gerade aus der Liste gefallen: Nachbarn über die alte Position finden
+    // (die nachgerückte steht jetzt auf derselben Position, die vorherige eine davor).
+    if (state.lastIndexFor === tx.id) {
+      return state.records[direction > 0 ? state.lastIndex : state.lastIndex - 1] || null;
+    }
     return null;  // Transaktion war nie in der Liste des Widgets (z. B. anders gefiltert)
   }
 
-  // Enter: speichern und zur nächsten Transaktion.
-  async function submit() {
+  // Enter: speichern und zur nächsten Transaktion, Shift+Enter: zur vorherigen.
+  async function submit(direction = 1) {
     if (state.busy || !state.current) return;
     if (state.list.open && state.list.index >= 0) chooseActive();
     else closeList();
 
     const tx = state.current;
     const snap = snapshot();
-    const next = nextRecord(tx);
+    const next = neighbourRecord(tx, direction);
 
     state.busy = true;
     let n;
@@ -561,10 +701,12 @@
       focusDefault();
     } else {
       state.rnDirty = false;
+      state.notizDirty = false;
       state.gkDirty = false;
       state.selected = null;
       const inList = state.records.some((r) => r.id === tx.id) || state.lastIndexFor === tx.id;
-      const where = inList ? 'Ende der Liste' : 'nicht in der Liste des Widgets';
+      const where = !inList ? 'nicht in der Liste des Widgets'
+        : (direction > 0 ? 'Ende der Liste' : 'Anfang der Liste');
       setStatus(n ? 'Gespeichert ✓ – ' + where : where[0].toUpperCase() + where.slice(1), 'ok');
       focusDefault();
     }
@@ -576,6 +718,7 @@
     if (!tx || !isDirty() || state.busy) return;
     const snap = snapshot();
     state.rnDirty = false;
+    state.notizDirty = false;
     state.gkDirty = false;
     state.selected = null;
     try {
@@ -583,6 +726,7 @@
       if (n) setStatus('Änderungen gespeichert ✓', 'ok');
       if (state.current && state.current.id === tx.id) {
         state.original.rn = snap.rn;
+        if (snap.notizDirty) state.original.notiz = snap.notiz;
         const res = resolveAccount(snap);
         if (res.ok && res.account) state.original.gk = res.account.name;
       }
@@ -621,14 +765,13 @@
         break;
       case 'Enter':
         e.preventDefault();
-        submit();
+        submit(e.shiftKey ? -1 : 1);
         break;
       case 'Tab':
         e.preventDefault();
         if (state.list.open && state.gkDirty) chooseActive();
         else closeList();
-        els.rn.focus();
-        els.rn.select();
+        focusCycle(els.gk, e.shiftKey ? -1 : 1);
         break;
       case 'Escape':
         e.preventDefault();
@@ -657,23 +800,26 @@
     }
   }
 
-  function onRnKeyDown(e) {
-    switch (e.key) {
-      case 'Tab':
-        e.preventDefault();
-        if (!els.gk.disabled) { els.gk.focus(); els.gk.select(); }
-        break;
-      case 'Enter':
-        e.preventDefault();
-        submit();
-        break;
-      case 'Escape':
-        e.preventDefault();
-        els.rn.value = state.original.rn;
-        state.rnDirty = false;
-        els.rn.select();
-        break;
-    }
+  // Tastatur für einfache Textfelder (Rechnungsnummer, Notiz).
+  function textFieldKeyDown(el, key) {
+    return (e) => {
+      switch (e.key) {
+        case 'Tab':
+          e.preventDefault();
+          focusCycle(el, e.shiftKey ? -1 : 1);
+          break;
+        case 'Enter':
+          e.preventDefault();
+          submit(e.shiftKey ? -1 : 1);
+          break;
+        case 'Escape':
+          e.preventDefault();
+          el.value = state.original[key];
+          state[key + 'Dirty'] = false;
+          el.select();
+          break;
+      }
+    };
   }
 
   function bindEvents() {
@@ -682,8 +828,10 @@
     els.gk.addEventListener('focus', () => loadAccounts());
     els.gk.addEventListener('blur', () => setTimeout(() => { if (document.activeElement !== els.gk) closeList(); }, 0));
 
-    els.rn.addEventListener('keydown', onRnKeyDown);
+    els.rn.addEventListener('keydown', textFieldKeyDown(els.rn, 'rn'));
     els.rn.addEventListener('input', () => { state.rnDirty = els.rn.value !== state.original.rn; });
+    els.notiz.addEventListener('keydown', textFieldKeyDown(els.notiz, 'notiz'));
+    els.notiz.addEventListener('input', () => { state.notizDirty = els.notiz.value !== state.original.notiz; });
 
     // Klick in die Liste: Konto übernehmen, Fokus bleibt im Feld.
     els.list.addEventListener('mousedown', (e) => {
@@ -707,7 +855,7 @@
 
     // Tab außerhalb der Felder holt den Fokus zurück ins Widget-Feld.
     document.addEventListener('keydown', (e) => {
-      if (e.key === 'Tab' && e.target !== els.gk && e.target !== els.rn && !els.app.hidden) {
+      if (e.key === 'Tab' && ![els.gk, els.rn, els.notiz].includes(e.target) && !els.app.hidden) {
         e.preventDefault();
         focusDefault();
       }
@@ -764,12 +912,13 @@
     if (cfg) for (const k of Object.keys(DEFAULT_CONFIG)) if (typeof cfg[k] === 'string') merged[k] = cfg[k];
     // Leere Werte: nur bei optionalen Spalten erlaubt, sonst Standard.
     for (const k of Object.keys(merged)) {
-      if (!merged[k] && k !== 'accountsReadonlyCol' && k !== 'accountsSignCol' && k !== 'accountsUsageCol') merged[k] = DEFAULT_CONFIG[k];
+      if (!merged[k] && !['accountsReadonlyCol', 'accountsSignCol', 'accountsUsageCol', 'splitsIsBankCol'].includes(k)) merged[k] = DEFAULT_CONFIG[k];
     }
     state.config = merged;
     state.txTable = merged.transactionsTable;
     state.accountsLoadedAt = 0;
     loadAccounts(true);
+    loadSplits();
   }
 
   // ---------------------------------------------------------------------------
@@ -813,6 +962,7 @@
         return;
       }
       state.records = rows.map(toTx);
+      if (state.splitsLoaded) scheduleSplitsRefresh(); else loadSplits();
       if (!state.records.length) {
         state.current = null;
         showMessage('<strong>Keine offenen Transaktionen.</strong> 🎉');

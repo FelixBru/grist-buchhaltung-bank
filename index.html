@@ -36,11 +36,17 @@
     </div>
 
     <div class="gk">
-      <label class="gk-label" for="gegenkonto">Gegenkonto</label>
-      <div class="combo">
-        <input id="gegenkonto" class="gk-input" type="text" autocomplete="off" spellcheck="false"
-               role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="gk-list">
-        <ul id="gk-list" class="gk-list" role="listbox" hidden></ul>
+      <div class="gk-main">
+        <label class="gk-label" for="gegenkonto">Gegenkonto</label>
+        <div class="combo">
+          <input id="gegenkonto" class="gk-input" type="text" autocomplete="off" spellcheck="false"
+                 role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="gk-list">
+          <ul id="gk-list" class="gk-list" role="listbox" hidden></ul>
+        </div>
+      </div>
+      <div class="notiz" id="notiz-wrap">
+        <label class="notiz-label" for="notiz">Notiz</label>
+        <input id="notiz" class="notiz-input" type="text" autocomplete="off">
       </div>
     </div>
   </main>

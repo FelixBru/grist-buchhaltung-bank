@@ -6,7 +6,7 @@ Gegenkonto tippen → `Enter` → nächste Transaktion.
 ```
 27.11.2026  Rechnungsnr. [K2611-03  ]  (o) Prüfen  (o) Checked      1 / 148 offen
 -89,99 €    Basislastschrift Ihr Auftrag 434041119909 vom 24.11.2026 …
-Gegenkonto  [1 AUS Ges|                                                   ]
+Gegenkonto  [1 AUS Ges|                          ]  Notiz [               ]
 ```
 
 ## Bedienung
@@ -16,9 +16,14 @@ Gegenkonto  [1 AUS Ges|                                                   ]
 | Tippen im Gegenkonto | Konten filtern (Nummer und Name, Groß/Klein und Umlaute egal) |
 | `↑` / `↓` | in der Vorschlagsliste wählen (`↓` im leeren Feld zeigt die meistgenutzten Konten) |
 | `Enter` | Gegenkonto und Rechnungsnummer speichern, zur nächsten Transaktion springen |
-| `Tab` / `⇧ Tab` | zwischen Gegenkonto und Rechnungsnummer wechseln (übernimmt den markierten Vorschlag) |
+| `⇧ Enter` | dasselbe, aber zur vorherigen Transaktion springen |
+| `Tab` / `⇧ Tab` | reihum Gegenkonto → Rechnungsnummer → Notiz → Gegenkonto (übernimmt im Gegenkonto den markierten Vorschlag) |
 | `Esc` | Liste schließen, beim zweiten Mal Eingabe verwerfen |
 | Klick auf Prüfen / Checked | wird sofort gespeichert |
+
+**Hinterlegtes Gegenkonto**
+
+Hat eine Transaktion schon genau ein Gegenkonto, steht es im Feld Gegenkonto – markiert, sodass Tippen es direkt ersetzt. `Enter` ohne Änderung springt einfach weiter, ein anderes Konto auswählen und `Enter` ändert es.
 
 **Was beim Speichern passiert**
 
@@ -26,6 +31,7 @@ Gegenkonto  [1 AUS Ges|                                                   ]
 - Transaktion hat genau einen Gegen-Split → dessen Konto wird geändert und der Betrag so neu berechnet, dass die Transaktion ausgeglichen ist (gleiche Rechnung wie die Trigger-Formel, wichtig bei Wechsel z. B. von Aufwand zu Erlös).
 - Mehrere Gegen-Splits → Feld gesperrt, bitte in der Splits-Tabelle bearbeiten.
 - Leeres Feld → Gegenkonto bleibt unverändert, es wird nichts gelöscht.
+- Rechnungsnummer und Notiz werden mit `Enter`/`⇧ Enter` zusammen mit dem Gegenkonto gespeichert.
 - Alles, was zu einer Buchung gehört, wird in **einem** Schritt geschrieben (ein `⌘Z` in Grist macht genau eine Buchung rückgängig).
 - Wählst du in Grist eine andere Transaktion oder klickst aus dem Widget heraus, werden ungespeicherte Eingaben automatisch gesichert (ein halb getipptes, unbekanntes Konto wird dabei ignoriert).
 
@@ -55,11 +61,14 @@ Das Repository enthält keine Daten; das Widget liest und schreibt ausschließli
    | Prüfen | `Prufen` |
    | Checked | `Checked` |
    | Buchungstext | `Beschreibung` |
-   | Splits (Referenzliste) | `Splits` |
-   | Bank-Split-ID | `bank_split_id` |
-   | Gegenkonto (Anzeige) | `Gegenkonto` |
+   | Notiz | `Notiz` (optional – ohne Zuordnung ist das Feld gesperrt) |
+   | Splits (Referenzliste) | `Splits` (optional, empfohlen) |
+   | Bank-Split-ID | `bank_split_id` (optional, empfohlen) |
+   | Gegenkonto (Anzeige) | `Gegenkonto` (optional) |
 
-5. **Sortieren & Filtern** des Widgets: Filter auf `Incomplete = true` und dieselbe Sortierung wie in der Transactions-Tabelle. Die Reihenfolge hier bestimmt, wohin `Enter` springt; „x / y offen“ zählt diese Liste.
+   Die optionalen Felder beschleunigen das Widget. Ohne sie liest es die Splits-Tabelle direkt (Bank-Split über `is_bank_split`).
+
+5. **Sortieren & Filtern** des Widgets: Filter auf `Incomplete = true` und dieselbe Sortierung wie in der Transactions-Tabelle. Die Reihenfolge hier bestimmt, wohin `Enter` und `⇧ Enter` springen; „x / y offen“ zählt diese Liste.
 
 ### Verknüpfung
 
@@ -76,7 +85,7 @@ Im Widget-Menü *Konfiguration öffnen* lassen sich die Tabellen- und Spalten-ID
 | Einstellung | Standard |
 |---|---|
 | Transaktionen: Tabelle | `Transactions` |
-| Splits: Tabelle / Transaktion / Konto / Betrag / Betrag mit Vorzeichen | `Splits` / `Transaction` / `Account` / `Betrag` / `Signed_Betrag` |
+| Splits: Tabelle / Transaktion / Konto / Betrag / Betrag mit Vorzeichen / ist Bank-Split | `Splits` / `Transaction` / `Account` / `Betrag` / `Signed_Betrag` / `is_bank_split` |
 | Konten: Tabelle / Anzeigename / schreibgeschützt / Vorzeichen / Splits | `Accounts` / `Kompletter_Name` / `Schreibgeschutzt` / `Sign` / `Splits` |
 
 Schreibgeschützte Konten erscheinen nicht in der Auswahl. Die Liste ist nach Treffergüte und dann nach Häufigkeit der Nutzung sortiert.
