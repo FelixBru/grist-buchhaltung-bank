@@ -950,7 +950,11 @@
   function bindEvents() {
     els.gk.addEventListener('keydown', onGkKeyDown);
     els.gk.addEventListener('input', onGkInput);
-    els.gk.addEventListener('focus', () => loadAccounts());
+    els.gk.addEventListener('focus', () => {
+      loadAccounts();
+      // Halb getipptes Konto: Vorschlagsliste beim Zurückkommen wieder öffnen
+      if (state.gkDirty && !state.selected && els.gk.value.trim()) openList(els.gk.value);
+    });
     els.gk.addEventListener('blur', () => setTimeout(() => { if (document.activeElement !== els.gk) closeList(); }, 0));
 
     els.rn.addEventListener('keydown', textFieldKeyDown(els.rn, 'rn'));
@@ -977,6 +981,25 @@
       if (window.getSelection && String(window.getSelection())) return;  // Text markieren erlauben
       focusDefault();
     });
+
+    // Schalter per Tastatur: Mac ⌃P / ⌃C, sonst Strg+Alt+P / Strg+Alt+C
+    // (auf Windows/Linux sind Strg+P und Strg+C Drucken und Kopieren).
+    document.addEventListener('keydown', (e) => {
+      if (els.app.hidden || !state.current) return;
+      const mac = /Mac|iPhone|iPad/.test(navigator.platform || navigator.userAgent);
+      const mods = mac ? (e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey)
+                       : (e.ctrlKey && e.altKey && !e.metaKey && !e.shiftKey);
+      if (!mods) return;
+      const key = e.code === 'KeyP' ? 'p' : e.code === 'KeyC' ? 'c' : '';
+      if (!key) return;
+      e.preventDefault();
+      e.stopPropagation();
+      const [input, col, label] = key === 'p'
+        ? [els.pruefen, 'Pruefen', 'Prüfen'] : [els.checked, 'Checked', 'Checked'];
+      input.checked = !input.checked;
+      setStatus(`${label}: ${input.checked ? 'an' : 'aus'}`, 'ok');
+      saveToggle(col, input.checked, input);
+    }, true);
 
     // Tab außerhalb der Felder holt den Fokus zurück ins Widget-Feld.
     document.addEventListener('keydown', (e) => {

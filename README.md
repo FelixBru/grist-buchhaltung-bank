@@ -19,6 +19,8 @@ Gegenkonto  [1 AUS Ges|                          ]  Notiz [               ]
 | `⇧ Enter` | dasselbe, aber zur vorherigen Transaktion springen |
 | `Tab` / `⇧ Tab` | reihum Gegenkonto → Rechnungsnummer → Notiz → Gegenkonto (übernimmt im Gegenkonto den markierten Vorschlag) |
 | `Esc` | Liste schließen, beim zweiten Mal Eingabe verwerfen |
+| `⌃ P` | Prüfen an/aus (Windows/Linux: `Strg Alt P`) |
+| `⌃ C` | Checked an/aus (Windows/Linux: `Strg Alt C`) |
 | Klick auf Prüfen / Checked | wird sofort gespeichert |
 
 **Hinterlegtes Gegenkonto**
