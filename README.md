@@ -64,17 +64,21 @@ Das Repository enthält keine Daten; das Widget liest und schreibt ausschließli
    | Notiz | `Notiz` (optional – ohne Zuordnung ist das Feld gesperrt) |
    | Splits (Referenzliste) | `Splits` (optional, empfohlen) |
    | Bank-Split-ID | `bank_split_id` (optional, empfohlen) |
+   | Offen (Enter-Reihenfolge) | `Incomplete` (optional, **empfohlen** – siehe Schritt 5) |
    | Gegenkonto (Anzeige) | `Gegenkonto` (optional) |
 
    Die optionalen Felder beschleunigen das Widget. Ohne sie liest es die Splits-Tabelle direkt (Bank-Split über `is_bank_split`).
 
-5. **Sortieren & Filtern** des Widgets: Filter auf `Incomplete = true` und dieselbe Sortierung wie in der Transactions-Tabelle. Die Reihenfolge hier bestimmt, wohin `Enter` und `⇧ Enter` springen; „x / y offen“ zählt diese Liste.
+5. **Sortieren & Filtern** des Widgets: **keinen Filter** setzen, nur dieselbe Sortierung wie in der Transactions-Tabelle.
+   Das Widget bekommt so alle Transaktionen und kann jedem Klick in der Tabelle folgen – auch zu fertigen Buchungen, deren Gegenkonto du ändern willst. Welche Buchungen offen sind, entscheidet das Widget selbst über die Zuordnung **Offen → `Incomplete`**: `Enter`/`⇧ Enter` springen nur zu offenen Buchungen, „x / y offen“ zählt nur diese.
+
+   > Wichtig: Steht im Widget selbst ein Grist-Filter (z. B. „Incomplete“), bekommt es fertige Buchungen gar nicht. Ein Klick darauf in der Tabelle kann das Widget dann nicht anzeigen – es bleibt bei der vorherigen Buchung stehen, und eine Eingabe würde dort gespeichert.
 
 ### Verknüpfung
 
 - **Widget ↔ Transactions-Tabelle (beidseitig):**
   bei der Tabelle unter *Daten → Select by* das Widget wählen, beim Widget unter *Daten → Select by* die Tabelle. Grist erlaubt diesen Kreis, weil beide dieselbe Tabelle zeigen. Klick in der Tabelle → Widget zeigt die Transaktion; `Enter` im Widget → Tabellencursor wandert mit.
-  Tipp: In beiden Widgets denselben Filter verwenden.
+  Die Tabelle darf gefiltert sein (z. B. „Incomplete“), das Widget nicht.
 - **Splits-Tabelle:** *Select by* → das Widget (oder die Transactions-Tabelle), Verknüpfung über die Spalte `Transaction`.
 - Beliebige weitere Widgets (Karte, Belegvorschau …) lassen sich genauso an das Widget hängen.
 
@@ -89,6 +93,12 @@ Im Widget-Menü *Konfiguration öffnen* lassen sich die Tabellen- und Spalten-ID
 | Konten: Tabelle / Anzeigename / schreibgeschützt / Vorzeichen / Splits | `Accounts` / `Kompletter_Name` / `Schreibgeschutzt` / `Sign` / `Splits` |
 
 Schreibgeschützte Konten erscheinen nicht in der Auswahl. Die Liste ist nach Treffergüte und dann nach Häufigkeit der Nutzung sortiert.
+
+### Fehlersuche
+
+*Konfiguration öffnen → Fehlersuche → Diagnose-Infos im Widget anzeigen* blendet unter den Feldern ein, was das Widget über die aktuelle Transaktion weiß: Zuordnungen, Rohwerte der Split-Spalten, gefundene Splits mit Konto und Bank-Kennzeichen, erkanntes Gegenkonto. Ein Screenshot davon zeigt schnell, wo es hakt.
+
+Zur Sicherheit ändert das Widget ein Gegenkonto nur, wenn es den Bank-Split sicher erkannt hat, und liest die Splits vor jedem Ändern des Gegenkontos frisch aus der Tabelle.
 
 ## Bekannte Grenzen
 

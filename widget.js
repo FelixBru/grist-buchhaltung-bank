@@ -27,6 +27,9 @@
       description: 'Referenzliste auf die Splits der Transaktion, z. B. "Splits". Ohne Zuordnung liest das Widget die Splits-Tabelle.' },
     { name: 'BankSplitId', title: 'Bank-Split-ID', type: 'Any', optional: true,
       description: 'ID des Bank-Splits, z. B. "bank_split_id". Ohne Zuordnung wird "is_bank_split" in Splits verwendet.' },
+    { name: 'Offen', title: 'Offen (Enter-Reihenfolge)', type: 'Bool', optional: true,
+      description: 'z. B. "Incomplete". Dann im Widget KEINEN Grist-Filter setzen: Das Widget bekommt alle ' +
+        'Transaktionen, folgt jedem Klick in der Tabelle und springt mit Enter nur zu offenen Buchungen.' },
     { name: 'Gegenkonto', title: 'Gegenkonto (Anzeige)', type: 'Any', optional: true,
       description: 'Text mit dem Namen des Gegenkontos, z. B. "Gegenkonto".' },
   ];
@@ -45,6 +48,7 @@
     accountsReadonlyCol: 'Schreibgeschutzt',
     accountsSignCol: 'Sign',
     accountsUsageCol: 'Splits',
+    debug: '',
   };
 
   const CONFIG_FORM = [
@@ -63,6 +67,8 @@
     { key: 'accountsReadonlyCol', label: 'Spalte schreibgeschützt (leer = keine)' },
     { key: 'accountsSignCol', label: 'Spalte Vorzeichen (Sign)' },
     { key: 'accountsUsageCol', label: 'Spalte Splits (für Sortierung nach Häufigkeit)' },
+    { heading: 'Fehlersuche' },
+    { key: 'debug', label: 'Diagnose-Infos im Widget anzeigen', type: 'checkbox' },
   ];
 
   const MAX_LIST_ITEMS = 50;
@@ -101,6 +107,8 @@
     list: { open: false, items: [], index: -1 },
     busy: false,
     statusTimer: null,
+    splitsError: '',
+    started: false,
   };
 
   const $ = (id) => document.getElementById(id);
@@ -117,6 +125,7 @@
     checked: $('checked'),
     status: $('status'),
     text: $('buchungstext'),
+    diag: $('diag'),
     gk: $('gegenkonto'),
     list: $('gk-list'),
     settings: $('settings'),
@@ -144,13 +153,35 @@
     return typeof v === 'number' && isFinite(v) ? moneyFmt.format(v) : '';
   }
 
+  // Liest eine Referenzliste in allen Formaten, die Grist liefern kann:
+  // [1,2] · ['L',1,2] · ['r','Splits',[1,2]] · {rowIds:[1,2]} · '[1,2]' · '1,2'
   function toIdList(v) {
-    if (typeof v === 'string' && v.trim().startsWith('[')) {
-      try { v = JSON.parse(v); } catch (e) { return []; }
+    if (v == null || v === '') return [];
+    if (typeof v === 'string') {
+      const t = v.trim();
+      if (t.startsWith('[')) {
+        try { return toIdList(JSON.parse(t)); } catch (e) { return []; }
+      }
+      return t.split(',').map((x) => Number(x.trim())).filter((n) => Number.isInteger(n) && n > 0);
+    }
+    if (typeof v === 'object' && !Array.isArray(v)) {
+      if (Array.isArray(v.rowIds)) return toIdList(v.rowIds);
+      return [];
     }
     if (!Array.isArray(v)) return [];
-    const arr = v[0] === 'L' ? v.slice(1) : v;
-    return arr.filter((n) => typeof n === 'number' && n > 0);
+    let arr = v;
+    if (arr[0] === 'L') arr = arr.slice(1);
+    else if (arr[0] === 'r' && Array.isArray(arr[2])) arr = arr[2];
+    return arr.map(toId).filter((n) => n > 0);
+  }
+
+  // Liest eine einzelne Referenz: 5 · '5' · ['R','Splits',5] · {rowId:5}
+  function toId(v) {
+    if (typeof v === 'number') return Number.isInteger(v) && v > 0 ? v : 0;
+    if (typeof v === 'string' && /^\d+$/.test(v.trim())) return Number(v.trim());
+    if (Array.isArray(v) && v[0] === 'R') return toId(v[2]);
+    if (v && typeof v === 'object' && 'rowId' in v) return toId(v.rowId);
+    return 0;
   }
 
   function str(v) {
@@ -236,16 +267,13 @@
   function toTx(raw) {
     const m = state.mappings || {};
     const v = (name) => (m[name] ? raw[m[name]] : undefined);
-    let splits = toIdList(v('Splits'));
-    const fromRef = splits.length > 0;
-    if (!fromRef && state.splitsByTx.has(raw.id)) splits = state.splitsByTx.get(raw.id);
-    let bankId = Number(v('BankSplitId')) || 0;
-    if (!bankId) {
-      const b = splits.find((id) => state.splitsById.get(id) && state.splitsById.get(id).isBank);
-      if (b) bankId = b;
-    }
-    return {
+    const tx = {
       id: raw.id,
+      rawSplits: v('Splits'),
+      rawBank: v('BankSplitId'),
+      refSplits: toIdList(v('Splits')),
+      mappedBankId: toId(v('BankSplitId')),
+      offen: m.Offen ? !!v('Offen') : true,
       datum: v('Datum'),
       rn: str(v('Rechnungsnummer')),
       notiz: str(v('Notiz')),
@@ -254,11 +282,22 @@
       checked: !!v('Checked'),
       text: str(v('Buchungstext')),
       gegenkonto: str(v('Gegenkonto')),
-      splits,
-      fromRef,
-      bankId,
-      counters: splits.filter((id) => id !== bankId),
     };
+    return withSplits(tx);
+  }
+
+  // Ermittelt Splits, Bank-Split und Gegen-Splits einer Transaktion.
+  // fresh = nur die gerade frisch geladene Splits-Tabelle verwenden (vor dem Schreiben).
+  function withSplits(tx, fresh = false) {
+    const cached = state.splitsLoaded ? (state.splitsByTx.get(tx.id) || []) : null;
+    let splits, source;
+    if (fresh && cached) { splits = cached; source = 'Splits-Tabelle (frisch)'; }
+    else if (tx.refSplits.length) { splits = tx.refSplits; source = 'Spalte Splits'; }
+    else if (cached) { splits = cached; source = 'Splits-Tabelle'; }
+    else { splits = []; source = 'noch nicht geladen'; }
+    let bankId = splits.includes(tx.mappedBankId) ? tx.mappedBankId : 0;
+    if (!bankId) bankId = splits.find((id) => state.splitsById.get(id) && state.splitsById.get(id).isBank) || 0;
+    return { ...tx, splits, splitSource: source, bankId, counters: splits.filter((id) => id !== bankId) };
   }
 
   // Name des hinterlegten Gegenkontos (nur bei genau einem Gegen-Split), sonst ''.
@@ -273,11 +312,16 @@
     return '';
   }
 
+  function openRecords() {
+    return state.records.filter((r) => r.offen);
+  }
+
   function updateCounter() {
-    const total = state.records.length;
-    const idx = state.current ? state.records.findIndex((r) => r.id === state.current.id) : -1;
-    if (idx >= 0) { state.lastIndex = idx; state.lastIndexFor = state.current.id; }
-    els.counter.textContent = `${idx >= 0 ? idx + 1 : '–'} / ${total} offen`;
+    const all = state.current ? state.records.findIndex((r) => r.id === state.current.id) : -1;
+    if (all >= 0) { state.lastIndex = all; state.lastIndexFor = state.current.id; }
+    const open = openRecords();
+    const idx = state.current ? open.findIndex((r) => r.id === state.current.id) : -1;
+    els.counter.textContent = `${idx >= 0 ? idx + 1 : '–'} / ${open.length} offen`;
   }
 
   // Zeigt eine Transaktion an. isNew = andere Transaktion als bisher (Eingaben zurücksetzen).
@@ -328,8 +372,31 @@
       }
     }
     updateCounter();
+    renderDiag();
     showApp();
     if (isNew) focusDefault();
+  }
+
+  // Zeigt, was das Widget über die aktuelle Transaktion weiß (Einstellungen → Fehlersuche).
+  function renderDiag() {
+    if (!state.config.debug || !state.current) { els.diag.hidden = true; return; }
+    const tx = state.current;
+    const acc = (id) => { const a = state.allAccountsById.get(id); return a ? a.name : `Konto #${id} (nicht gefunden)`; };
+    const lines = [
+      `Transaktion #${tx.id}   offen: ${tx.offen ? 'ja' : 'nein'}   Widget-Zeilen: ${state.records.length} (offen: ${openRecords().length})`,
+      `Zuordnungen: ${JSON.stringify(state.mappings)}`,
+      `Spalte Splits (roh): ${JSON.stringify(tx.rawSplits)}   Bank-Split-ID (roh): ${JSON.stringify(tx.rawBank)}`,
+      `Splits laut ${tx.splitSource}: ${JSON.stringify(tx.splits)}   Bank-Split: ${tx.bankId || '–'}`,
+      ...tx.splits.map((id) => {
+        const sp = state.splitsById.get(id);
+        return `  Split #${id}: ` + (sp ? `${acc(sp.account)}${sp.isBank ? '  [Bank]' : ''}${id === tx.bankId ? '  ← Bank-Split' : ''}` : 'nicht in der geladenen Splits-Tabelle');
+      }),
+      `Gegen-Splits: ${JSON.stringify(tx.counters)}   angezeigt: "${gkDisplay(tx)}"   Anzeige-Spalte: "${tx.gegenkonto}"`,
+      `Geladen: ${state.splitsById.size} Splits, ${state.allAccountsById.size} Konten` +
+        (state.splitsError ? `   Fehler Splits: ${state.splitsError}` : ''),
+    ];
+    els.diag.textContent = lines.join('\n');
+    els.diag.hidden = false;
   }
 
   function notizMapped() {
@@ -393,8 +460,11 @@
   }
 
   // Lädt Transaktion, Konto und Bank-Kennzeichen aller Splits.
-  async function loadSplits() {
-    if (state.splitsLoading) return state.splitsLoading;
+  async function loadSplits(force = false) {
+    if (state.splitsLoading) {
+      await state.splitsLoading;
+      if (!force) return;
+    }
     const c = state.config;
     state.splitsLoading = (async () => {
       try {
@@ -402,10 +472,11 @@
         const txCol = d[c.splitsTransactionCol], accCol = d[c.splitsAccountCol];
         if (!txCol || !accCol) throw new UserError(`Spalten „${c.splitsTransactionCol}“/„${c.splitsAccountCol}“ in „${c.splitsTable}“ nicht gefunden.`);
         const bankCol = (c.splitsIsBankCol && d[c.splitsIsBankCol]) || [];
+        const signedCol = (c.splitsSignedAmountCol && d[c.splitsSignedAmountCol]) || [];
         const byId = new Map(), byTx = new Map();
         d.id.forEach((id, i) => {
-          const tx = txCol[i];
-          byId.set(id, { tx, account: accCol[i], isBank: !!bankCol[i] });
+          const tx = toId(txCol[i]);
+          byId.set(id, { tx, account: toId(accCol[i]), isBank: !!bankCol[i], signed: signedCol[i] });
           if (tx) {
             if (!byTx.has(tx)) byTx.set(tx, []);
             byTx.get(tx).push(id);
@@ -414,8 +485,10 @@
         state.splitsById = byId;
         state.splitsByTx = byTx;
         state.splitsLoaded = true;
+        state.splitsError = '';
         rerenderCurrent();
       } catch (e) {
+        state.splitsError = e.message;
         setStatus('Splits konnten nicht geladen werden: ' + e.message, 'error');
       } finally {
         state.splitsLoading = null;
@@ -434,20 +507,7 @@
     if (!state.current || state.busy) return;
     const fresh = state.records.find((r) => r.id === state.current.id);
     // Rohdaten neu auswerten, damit Cache-Fallbacks greifen
-    render(fresh ? reTx(fresh) : reTx(state.current), false);
-  }
-
-  // Wertet eine bereits umgewandelte Transaktion mit dem aktuellen Cache neu aus.
-  function reTx(tx) {
-    if (tx.fromRef) {
-      if (tx.bankId) return tx;
-      const b = tx.splits.find((id) => state.splitsById.get(id) && state.splitsById.get(id).isBank);
-      return b ? { ...tx, bankId: b, counters: tx.splits.filter((id) => id !== b) } : tx;
-    }
-    const splits = state.splitsByTx.get(tx.id) || [];
-    let bankId = tx.bankId;
-    if (!bankId) bankId = splits.find((id) => state.splitsById.get(id) && state.splitsById.get(id).isBank) || 0;
-    return { ...tx, splits, bankId, counters: splits.filter((id) => id !== bankId) };
+    render(withSplits(fresh || state.current), false);
   }
 
   function byUsage(a, b) {
@@ -592,15 +652,14 @@
   // Betrag für den Gegen-Split so, dass die Transaktion ausgeglichen ist
   // (gleiche Rechnung wie die Trigger-Formel _default_Betrag).
   async function balancedAmount(tx, splitId, account) {
-    const c = state.config;
     if (typeof account.sign !== 'boolean') return null;
-    const d = await grist.docApi.fetchTable(c.splitsTable);
-    const txCol = d[c.splitsTransactionCol], signed = d[c.splitsSignedAmountCol];
-    if (!txCol || !signed) return null;
     let sum = 0;
-    d.id.forEach((id, i) => {
-      if (txCol[i] === tx.id && id !== splitId && typeof signed[i] === 'number') sum += signed[i];
-    });
+    for (const id of tx.splits) {
+      if (id === splitId) continue;
+      const sp = state.splitsById.get(id);
+      if (!sp || typeof sp.signed !== 'number') return null;  // unbekannt: Betrag nicht anfassen
+      sum += sp.signed;
+    }
     const amount = -sum * (account.sign ? 1 : -1);
     return Math.round(amount * 1e6) / 1e6 + 0;  // +0 macht aus -0 eine 0
   }
@@ -610,11 +669,12 @@
   async function commit(tx, snap, { strict }) {
     const c = state.config, m = state.mappings;
     const actions = [];
-    // Kam die Split-Liste nicht aus Grist selbst, vor dem Schreiben frisch laden,
-    // damit nie versehentlich ein zusätzlicher Split angelegt wird.
-    if (!tx.fromRef && snap.gkDirty) {
-      await loadSplits();
-      tx = reTx(tx);
+    // Vor dem Ändern des Gegenkontos die Splits frisch laden: So wird sicher entschieden,
+    // ob ein neuer Split angelegt oder der vorhandene geändert wird.
+    if (snap.gkDirty) {
+      await loadSplits(true);
+      if (!state.splitsLoaded) throw new Error('Splits-Tabelle konnte nicht gelesen werden.');
+      tx = withSplits(tx, true);
     }
 
     const txFields = {};
@@ -629,6 +689,14 @@
       throw new UserError(`Konto „${snap.gk}“ nicht gefunden – bitte aus der Liste wählen.`);
     }
     if (res.ok && res.account) {
+      if (tx.splits.length && !tx.bankId) {
+        // Ohne erkannten Bank-Split könnte sonst der Bank-Split selbst umgebucht werden.
+        throw new UserError('Bank-Split dieser Transaktion nicht erkannt – Gegenkonto nicht geändert. ' +
+          'Bitte Einstellungen → Fehlersuche prüfen.');
+      }
+      if (tx.counters.length > 1) {
+        throw new UserError(`Diese Transaktion hat ${tx.counters.length} Gegenkonten – bitte in der Splits-Tabelle bearbeiten.`);
+      }
       if (tx.counters.length === 0) {
         // Betrag füllt die Trigger-Formel in Splits.
         actions.push(['AddRecord', c.splitsTable, null, {
@@ -644,7 +712,6 @@
         } catch (e) { /* Betrag bleibt unverändert */ }
         actions.push(['UpdateRecord', c.splitsTable, splitId, fields]);
       }
-      // Mehrere Gegen-Splits: Feld ist gesperrt, hier passiert nichts.
     }
 
     if (actions.length) {
@@ -656,12 +723,21 @@
 
   // direction: +1 = nächste, -1 = vorherige Transaktion
   function neighbourRecord(tx, direction) {
-    const idx = state.records.findIndex((r) => r.id === tx.id);
-    if (idx >= 0) return state.records[idx + direction] || null;
+    const recs = state.records;
+    const idx = recs.findIndex((r) => r.id === tx.id);
+    if (idx >= 0) {
+      // nächste offene Buchung in dieser Richtung (ohne Zuordnung "Offen" sind alle offen)
+      for (let i = idx + direction; i >= 0 && i < recs.length; i += direction) {
+        if (recs[i].offen) return recs[i];
+      }
+      return null;
+    }
     // Aktuelle Transaktion ist gerade aus der Liste gefallen: Nachbarn über die alte Position finden
     // (die nachgerückte steht jetzt auf derselben Position, die vorherige eine davor).
     if (state.lastIndexFor === tx.id) {
-      return state.records[direction > 0 ? state.lastIndex : state.lastIndex - 1] || null;
+      for (let i = direction > 0 ? state.lastIndex : state.lastIndex - 1; i >= 0 && i < recs.length; i += direction) {
+        if (recs[i].offen) return recs[i];
+      }
     }
     return null;  // Transaktion war nie in der Liste des Widgets (z. B. anders gefiltert)
   }
@@ -873,6 +949,9 @@
     const c = state.config;
     els.settingsForm.innerHTML = CONFIG_FORM.map((f) => f.heading
       ? `<h3>${escapeHtml(f.heading)}</h3>`
+      : f.type === 'checkbox'
+      ? `<label for="cfg-${f.key}">${escapeHtml(f.label)}</label>
+         <input type="checkbox" id="cfg-${f.key}" data-key="${f.key}" ${c[f.key] ? 'checked' : ''}>`
       : `<label for="cfg-${f.key}">${escapeHtml(f.label)}</label>
          <input type="text" id="cfg-${f.key}" data-key="${f.key}" value="${escapeHtml(str(c[f.key]))}"
                 placeholder="${escapeHtml(DEFAULT_CONFIG[f.key])}" spellcheck="false">`
@@ -891,11 +970,16 @@
   function bindSettings() {
     $('settings-cancel').addEventListener('click', hideSettings);
     $('settings-reset').addEventListener('click', () => {
-      els.settingsForm.querySelectorAll('input[data-key]').forEach((i) => { i.value = DEFAULT_CONFIG[i.dataset.key]; });
+      els.settingsForm.querySelectorAll('input[data-key]').forEach((i) => {
+        if (i.type === 'checkbox') i.checked = !!DEFAULT_CONFIG[i.dataset.key];
+        else i.value = DEFAULT_CONFIG[i.dataset.key];
+      });
     });
     $('settings-save').addEventListener('click', async () => {
       const opts = {};
-      els.settingsForm.querySelectorAll('input[data-key]').forEach((i) => { opts[i.dataset.key] = i.value.trim(); });
+      els.settingsForm.querySelectorAll('input[data-key]').forEach((i) => {
+        opts[i.dataset.key] = i.type === 'checkbox' ? (i.checked ? 'ja' : '') : i.value.trim();
+      });
       try {
         await grist.setOptions({ config: opts });
         applyConfig(opts);
@@ -912,13 +996,14 @@
     if (cfg) for (const k of Object.keys(DEFAULT_CONFIG)) if (typeof cfg[k] === 'string') merged[k] = cfg[k];
     // Leere Werte: nur bei optionalen Spalten erlaubt, sonst Standard.
     for (const k of Object.keys(merged)) {
-      if (!merged[k] && !['accountsReadonlyCol', 'accountsSignCol', 'accountsUsageCol', 'splitsIsBankCol'].includes(k)) merged[k] = DEFAULT_CONFIG[k];
+      if (!merged[k] && !['accountsReadonlyCol', 'accountsSignCol', 'accountsUsageCol', 'splitsIsBankCol', 'debug'].includes(k)) merged[k] = DEFAULT_CONFIG[k];
     }
     state.config = merged;
     state.txTable = merged.transactionsTable;
     state.accountsLoadedAt = 0;
     loadAccounts(true);
     loadSplits();
+    renderDiag();
   }
 
   // ---------------------------------------------------------------------------
@@ -968,6 +1053,15 @@
         showMessage('<strong>Keine offenen Transaktionen.</strong> 🎉');
         return;
       }
+      if (!state.current && !state.started && state.mappings.Offen) {
+        // Start: erste offene Buchung zeigen
+        const first = openRecords()[0];
+        if (first) {
+          state.started = true;
+          render(first, true);
+          grist.setCursorPos({ rowId: first.id }).catch(() => {});
+        }
+      }
       if (state.current) {
         const fresh = state.records.find((r) => r.id === state.current.id);
         if (fresh) render(fresh, false);
@@ -982,6 +1076,17 @@
       if (!mappingsComplete(state.mappings)) return;
       const tx = toTx(raw);
       if (state.busy) return;  // Während des Speicherns steuert submit() die Navigation.
+      if (!state.started && state.mappings.Offen && !tx.offen && state.records.length) {
+        // Beim Laden steht Grists Cursor oft auf einer fertigen Buchung: zur ersten offenen springen.
+        const first = openRecords()[0];
+        if (first) {
+          state.started = true;
+          render(first, true);
+          grist.setCursorPos({ rowId: first.id }).catch(() => {});
+          return;
+        }
+      }
+      state.started = true;
       if (!state.current || tx.id !== state.current.id) {
         if (state.current && isDirty()) autosave(state.current);
         render(tx, true);
