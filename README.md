@@ -4,10 +4,9 @@ Ein Custom Widget, mit dem man Bankbuchungen per Tastatur kontiert:
 Gegenkonto tippen → `Enter` → nächste Transaktion.
 
 ```
-27.11.2026   Rechnungsnr. [K2611-03     ]                1 / 148 offen
--89,99 €     (o) Prüfen   (o) Checked
-Basislastschrift Ihr Auftrag 434041119909 vom 24.11.2026 …
-Gegenkonto   [1 AUS Ges|                                          ]
+27.11.2026  Rechnungsnr. [K2611-03  ]  (o) Prüfen  (o) Checked      1 / 148 offen
+-89,99 €    Basislastschrift Ihr Auftrag 434041119909 vom 24.11.2026 …
+Gegenkonto  [1 AUS Ges|                                                   ]
 ```
 
 ## Bedienung

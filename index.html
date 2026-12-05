@@ -16,11 +16,6 @@
       <span id="datum" class="datum"></span>
       <label class="rn-label" for="rechnungsnr">Rechnungsnr.</label>
       <input id="rechnungsnr" class="rn-input" type="text" autocomplete="off" spellcheck="false">
-      <span id="counter" class="counter"></span>
-    </div>
-
-    <div class="row row2">
-      <span id="betrag" class="betrag"></span>
       <label class="toggle">
         <input type="checkbox" id="pruefen" tabindex="-1">
         <span class="switch" aria-hidden="true"></span>
@@ -32,9 +27,13 @@
         <span>Checked</span>
       </label>
       <span id="status" class="status" role="status" aria-live="polite"></span>
+      <span id="counter" class="counter"></span>
     </div>
 
-    <div id="buchungstext" class="buchungstext"></div>
+    <div class="row row-text">
+      <span id="betrag" class="betrag"></span>
+      <div id="buchungstext" class="buchungstext"></div>
+    </div>
 
     <div class="gk">
       <label class="gk-label" for="gegenkonto">Gegenkonto</label>
