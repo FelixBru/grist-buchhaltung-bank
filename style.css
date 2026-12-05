@@ -1,0 +1,272 @@
+/* Farben: nutzt Grists Theme-Variablen, falls vorhanden, sonst helle Standardwerte. */
+:root {
+  --text: var(--grist-theme-text, #262633);
+  --text-light: var(--grist-theme-text-light, #929299);
+  --bg: var(--grist-theme-page-bg, #ffffff);
+  --panel-bg: var(--grist-theme-page-panels-main-panel-bg, #f7f7f7);
+  --border: var(--grist-theme-input-border, #d9d9d9);
+  --input-bg: var(--grist-theme-input-bg, #ffffff);
+  --accent: var(--grist-theme-control-primary-bg, #16b378);
+  --accent-text: var(--grist-theme-control-primary-fg, #ffffff);
+  --hover: var(--grist-theme-menu-item-selected-bg, #e8f7f1);
+  --negative: #d0021b;
+  --error: #d0021b;
+  --ok: #16b378;
+}
+
+* { box-sizing: border-box; }
+
+html, body {
+  margin: 0;
+  height: 100%;
+  background: var(--bg);
+  color: var(--text);
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, "Helvetica Neue", Arial, sans-serif;
+  font-size: 13px;
+}
+
+[hidden] { display: none !important; }
+
+.message {
+  padding: 16px;
+  color: var(--text-light);
+  line-height: 1.5;
+}
+.message strong { color: var(--text); }
+
+main {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  min-height: 100%;
+}
+
+.row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-height: 28px;
+}
+
+/* Zeile 1: Datum · Rechnungsnr. · Zähler */
+.datum {
+  font-weight: 600;
+  white-space: nowrap;
+  min-width: 84px;
+}
+.rn-label {
+  color: var(--text-light);
+  white-space: nowrap;
+}
+.rn-input {
+  flex: 0 1 220px;
+  min-width: 80px;
+}
+.counter {
+  margin-left: auto;
+  color: var(--text-light);
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Zeile 2: Betrag · Schalter · Status */
+.betrag {
+  font-size: 15px;
+  font-weight: 700;
+  min-width: 84px;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.betrag.negative { color: var(--negative); }
+
+.toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+  user-select: none;
+  white-space: nowrap;
+}
+.toggle input {
+  position: absolute;
+  opacity: 0;
+  width: 1px;
+  height: 1px;
+  pointer-events: none;
+}
+.switch {
+  position: relative;
+  width: 30px;
+  height: 17px;
+  border-radius: 9px;
+  background: var(--border);
+  transition: background .15s;
+  flex: none;
+}
+.switch::after {
+  content: "";
+  position: absolute;
+  top: 2px;
+  left: 2px;
+  width: 13px;
+  height: 13px;
+  border-radius: 50%;
+  background: #fff;
+  box-shadow: 0 1px 2px rgba(0,0,0,.25);
+  transition: transform .15s;
+}
+.toggle input:checked + .switch { background: var(--accent); }
+.toggle input:checked + .switch::after { transform: translateX(13px); }
+
+.status {
+  margin-left: auto;
+  font-size: 12px;
+  color: var(--text-light);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  max-width: 50%;
+}
+.status.ok { color: var(--ok); }
+.status.error { color: var(--error); font-weight: 600; white-space: normal; }
+
+/* Buchungstext */
+.buchungstext {
+  white-space: pre-wrap;
+  word-break: break-word;
+  line-height: 1.45;
+  padding: 8px 10px;
+  background: var(--panel-bg);
+  border-radius: 4px;
+  max-height: 40vh;
+  overflow: auto;
+}
+.buchungstext:empty::before {
+  content: "(kein Buchungstext)";
+  color: var(--text-light);
+}
+
+/* Eingabefelder */
+input[type="text"] {
+  height: 28px;
+  padding: 0 8px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--input-bg);
+  color: var(--text);
+  font: inherit;
+  outline: none;
+}
+input[type="text"]:focus {
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 25%, transparent);
+}
+input[type="text"]:disabled {
+  background: var(--panel-bg);
+  color: var(--text-light);
+}
+input.invalid {
+  border-color: var(--error) !important;
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--error) 20%, transparent) !important;
+}
+
+/* Gegenkonto mit Auswahlliste */
+.gk {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.gk-label {
+  font-weight: 600;
+  white-space: nowrap;
+  min-width: 84px;
+}
+.combo {
+  position: relative;
+  flex: 1;
+}
+.gk-input {
+  width: 100%;
+  height: 32px !important;
+  font-size: 14px !important;
+}
+.gk-list {
+  position: absolute;
+  left: 0;
+  right: 0;
+  top: calc(100% + 2px);
+  margin: 0;
+  padding: 4px 0;
+  list-style: none;
+  background: var(--input-bg);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  box-shadow: 0 4px 14px rgba(0,0,0,.15);
+  overflow-y: auto;
+  max-height: 240px;
+  z-index: 10;
+}
+.gk-list.up {
+  top: auto;
+  bottom: calc(100% + 2px);
+}
+.gk-list li {
+  padding: 5px 10px;
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.gk-list li.active {
+  background: var(--accent);
+  color: var(--accent-text);
+}
+.gk-list li:not(.active):hover { background: var(--hover); }
+.gk-list li mark {
+  background: none;
+  color: inherit;
+  font-weight: 700;
+  text-decoration: underline;
+}
+.gk-list li.empty {
+  color: var(--text-light);
+  cursor: default;
+}
+
+/* Einstellungen */
+.settings {
+  padding: 12px 16px;
+}
+.settings h2 { font-size: 15px; margin: 0 0 6px; }
+.settings .hint { color: var(--text-light); margin: 0 0 12px; line-height: 1.4; }
+.settings form {
+  display: grid;
+  grid-template-columns: minmax(160px, max-content) minmax(140px, 260px);
+  gap: 6px 12px;
+  align-items: center;
+}
+.settings h3 {
+  grid-column: 1 / -1;
+  font-size: 13px;
+  margin: 10px 0 2px;
+}
+.settings-buttons {
+  display: flex;
+  gap: 8px;
+  margin-top: 16px;
+}
+button {
+  font: inherit;
+  padding: 5px 12px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--input-bg);
+  color: var(--text);
+  cursor: pointer;
+}
+button.primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-text);
+}

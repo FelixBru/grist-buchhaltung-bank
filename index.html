@@ -1,0 +1,64 @@
+<!doctype html>
+<html lang="de">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Grist Buchhaltung Bank</title>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <!-- Hinweise: lädt, Spalten fehlen, keine Daten, außerhalb von Grist -->
+  <div id="message" class="message">Lade …</div>
+
+  <!-- Hauptansicht -->
+  <main id="app" hidden>
+    <div class="row row1">
+      <span id="datum" class="datum"></span>
+      <label class="rn-label" for="rechnungsnr">Rechnungsnr.</label>
+      <input id="rechnungsnr" class="rn-input" type="text" autocomplete="off" spellcheck="false">
+      <span id="counter" class="counter"></span>
+    </div>
+
+    <div class="row row2">
+      <span id="betrag" class="betrag"></span>
+      <label class="toggle">
+        <input type="checkbox" id="pruefen" tabindex="-1">
+        <span class="switch" aria-hidden="true"></span>
+        <span>Prüfen</span>
+      </label>
+      <label class="toggle">
+        <input type="checkbox" id="checked" tabindex="-1">
+        <span class="switch" aria-hidden="true"></span>
+        <span>Checked</span>
+      </label>
+      <span id="status" class="status" role="status" aria-live="polite"></span>
+    </div>
+
+    <div id="buchungstext" class="buchungstext"></div>
+
+    <div class="gk">
+      <label class="gk-label" for="gegenkonto">Gegenkonto</label>
+      <div class="combo">
+        <input id="gegenkonto" class="gk-input" type="text" autocomplete="off" spellcheck="false"
+               role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="gk-list">
+        <ul id="gk-list" class="gk-list" role="listbox" hidden></ul>
+      </div>
+    </div>
+  </main>
+
+  <!-- Einstellungen (über "Konfiguration öffnen" im Grist-Panel) -->
+  <section id="settings" class="settings" hidden>
+    <h2>Einstellungen</h2>
+    <p class="hint">Tabellen- und Spalten-IDs (nicht die Beschriftungen) für Splits und Konten.
+      Die Spalten der Transaktionen ordnest du rechts im Grist-Panel zu.</p>
+    <form id="settings-form"></form>
+    <div class="settings-buttons">
+      <button type="button" id="settings-reset">Standardwerte</button>
+      <button type="button" id="settings-cancel">Abbrechen</button>
+      <button type="button" id="settings-save" class="primary">Speichern</button>
+    </div>
+  </section>
+
+  <script src="widget.js"></script>
+</body>
+</html>

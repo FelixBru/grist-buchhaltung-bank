@@ -1,0 +1,845 @@
+/*
+ * Grist Buchhaltung Bank – Custom Widget
+ *
+ * Zeigt eine Transaktion (Bankbuchung) an und legt per Tastatur das Gegenkonto
+ * als Split an. Enter speichert und springt zur nächsten Transaktion.
+ * Keine Abhängigkeiten außer der Grist-Plugin-API.
+ */
+(() => {
+  'use strict';
+
+  // ---------------------------------------------------------------------------
+  // Konfiguration
+  // ---------------------------------------------------------------------------
+
+  // Spalten der Tabelle, die das Widget anzeigt (Transactions).
+  // Werden rechts im Grist-Panel zugeordnet.
+  const COLUMNS = [
+    { name: 'Datum', title: 'Datum', type: 'Date' },
+    { name: 'Rechnungsnummer', title: 'Rechnungsnummer', type: 'Text' },
+    { name: 'Betrag', title: 'Betrag', type: 'Numeric' },
+    { name: 'Pruefen', title: 'Prüfen', type: 'Bool' },
+    { name: 'Checked', title: 'Checked', type: 'Bool' },
+    { name: 'Buchungstext', title: 'Buchungstext', type: 'Text' },
+    { name: 'Splits', title: 'Splits (Referenzliste)', type: 'Any',
+      description: 'Referenzliste auf die Splits der Transaktion, z. B. "Splits".' },
+    { name: 'BankSplitId', title: 'Bank-Split-ID', type: 'Any',
+      description: 'ID des Bank-Splits, z. B. "bank_split_id".' },
+    { name: 'Gegenkonto', title: 'Gegenkonto (Anzeige)', type: 'Any', optional: true,
+      description: 'Text mit dem Namen des Gegenkontos, z. B. "Gegenkonto".' },
+  ];
+
+  // Tabellen und Spalten außerhalb der Widget-Tabelle (über "Konfiguration öffnen" änderbar).
+  const DEFAULT_CONFIG = {
+    transactionsTable: 'Transactions',
+    splitsTable: 'Splits',
+    splitsTransactionCol: 'Transaction',
+    splitsAccountCol: 'Account',
+    splitsAmountCol: 'Betrag',
+    splitsSignedAmountCol: 'Signed_Betrag',
+    accountsTable: 'Accounts',
+    accountsNameCol: 'Kompletter_Name',
+    accountsReadonlyCol: 'Schreibgeschutzt',
+    accountsSignCol: 'Sign',
+    accountsUsageCol: 'Splits',
+  };
+
+  const CONFIG_FORM = [
+    { heading: 'Transaktionen' },
+    { key: 'transactionsTable', label: 'Tabelle' },
+    { heading: 'Splits' },
+    { key: 'splitsTable', label: 'Tabelle' },
+    { key: 'splitsTransactionCol', label: 'Spalte Transaktion (Referenz)' },
+    { key: 'splitsAccountCol', label: 'Spalte Konto (Referenz)' },
+    { key: 'splitsAmountCol', label: 'Spalte Betrag' },
+    { key: 'splitsSignedAmountCol', label: 'Spalte Betrag mit Vorzeichen' },
+    { heading: 'Konten' },
+    { key: 'accountsTable', label: 'Tabelle' },
+    { key: 'accountsNameCol', label: 'Spalte Anzeigename' },
+    { key: 'accountsReadonlyCol', label: 'Spalte schreibgeschützt (leer = keine)' },
+    { key: 'accountsSignCol', label: 'Spalte Vorzeichen (Sign)' },
+    { key: 'accountsUsageCol', label: 'Spalte Splits (für Sortierung nach Häufigkeit)' },
+  ];
+
+  const MAX_LIST_ITEMS = 50;
+  const ACCOUNTS_MAX_AGE_MS = 60 * 1000;
+
+  // ---------------------------------------------------------------------------
+  // Zustand
+  // ---------------------------------------------------------------------------
+
+  const state = {
+    config: { ...DEFAULT_CONFIG },
+    txTable: DEFAULT_CONFIG.transactionsTable,
+    mappings: null,
+    records: [],          // Transaktionen in der Reihenfolge des Widgets (Filter + Sortierung)
+    current: null,        // angezeigte Transaktion
+    lastIndex: 0,         // letzte bekannte Position von current in records …
+    lastIndexFor: null,   // … und zu welcher Transaktion sie gehört
+    accounts: [],
+    accountsLoadedAt: 0,
+    accountsLoading: null,
+    // Eingaben
+    original: { rn: '', gk: '' },
+    rnDirty: false,
+    gkDirty: false,
+    selected: null,       // im Dropdown gewähltes Konto
+    // Dropdown
+    list: { open: false, items: [], index: -1 },
+    busy: false,
+    statusTimer: null,
+  };
+
+  const $ = (id) => document.getElementById(id);
+  const els = {
+    message: $('message'),
+    app: $('app'),
+    datum: $('datum'),
+    rn: $('rechnungsnr'),
+    counter: $('counter'),
+    betrag: $('betrag'),
+    pruefen: $('pruefen'),
+    checked: $('checked'),
+    status: $('status'),
+    text: $('buchungstext'),
+    gk: $('gegenkonto'),
+    list: $('gk-list'),
+    settings: $('settings'),
+    settingsForm: $('settings-form'),
+  };
+
+  // ---------------------------------------------------------------------------
+  // Hilfsfunktionen
+  // ---------------------------------------------------------------------------
+
+  const dateFmt = new Intl.DateTimeFormat('de-DE', { day: '2-digit', month: '2-digit', year: 'numeric', timeZone: 'UTC' });
+  const moneyFmt = new Intl.NumberFormat('de-DE', { style: 'currency', currency: 'EUR' });
+
+  function formatDate(v) {
+    if (v == null || v === '') return '';
+    let d = null;
+    if (v instanceof Date) d = v;
+    else if (typeof v === 'number') d = new Date(v * 1000);           // Grist: Sekunden seit 1970
+    else if (Array.isArray(v) && v[0] === 'd') d = new Date(v[1] * 1000);
+    else if (typeof v === 'string') d = new Date(v);
+    return d && !isNaN(d) ? dateFmt.format(d) : String(v);
+  }
+
+  function formatMoney(v) {
+    return typeof v === 'number' && isFinite(v) ? moneyFmt.format(v) : '';
+  }
+
+  function toIdList(v) {
+    if (!Array.isArray(v)) return [];
+    const arr = v[0] === 'L' ? v.slice(1) : v;
+    return arr.filter((n) => typeof n === 'number' && n > 0);
+  }
+
+  function str(v) {
+    return v == null ? '' : String(v);
+  }
+
+  // Normalisiert Zeichen für die Suche, ohne die Länge zu ändern (für Hervorhebung).
+  function normChar(c) {
+    return c.normalize('NFD')[0].toLowerCase();
+  }
+  function normStr(s) {
+    return Array.from(s, normChar).join('');
+  }
+
+  function escapeHtml(s) {
+    return s.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  }
+
+  class UserError extends Error {}
+
+  // ---------------------------------------------------------------------------
+  // Grist-API laden
+  // ---------------------------------------------------------------------------
+
+  function loadScript(src) {
+    return new Promise((resolve, reject) => {
+      const s = document.createElement('script');
+      s.src = src;
+      s.onload = resolve;
+      s.onerror = () => reject(new Error('Konnte ' + src + ' nicht laden'));
+      document.head.appendChild(s);
+    });
+  }
+
+  // Lädt die API bevorzugt vom eigenen Grist-Server (passende Version, kein Drittanbieter),
+  // sonst von docs.getgrist.com.
+  async function loadGristApi() {
+    if (window.grist) return;
+    const candidates = [];
+    try {
+      if (document.referrer) candidates.push(new URL('/grist-plugin-api.js', document.referrer).href);
+    } catch (e) { /* ignorieren */ }
+    candidates.push('https://docs.getgrist.com/grist-plugin-api.js');
+    for (const src of candidates) {
+      try {
+        await loadScript(src);
+        if (window.grist) return;
+      } catch (e) { /* nächsten Kandidaten versuchen */ }
+    }
+    throw new Error('Grist-Plugin-API konnte nicht geladen werden.');
+  }
+
+  // ---------------------------------------------------------------------------
+  // Anzeige
+  // ---------------------------------------------------------------------------
+
+  function showMessage(html) {
+    els.message.innerHTML = html;
+    els.message.hidden = false;
+    els.app.hidden = true;
+  }
+
+  function showApp() {
+    if (!els.settings.hidden) return;
+    els.message.hidden = true;
+    els.app.hidden = false;
+  }
+
+  function setStatus(text, kind = '', sticky = false) {
+    clearTimeout(state.statusTimer);
+    els.status.textContent = text;
+    els.status.className = 'status' + (kind ? ' ' + kind : '');
+    els.status.title = text;
+    if (text && !sticky && kind !== 'error') {
+      state.statusTimer = setTimeout(() => setStatus(''), 2500);
+    }
+  }
+
+  function mappingsComplete(m) {
+    return !!m && COLUMNS.every((c) => c.optional || m[c.name]);
+  }
+
+  function toTx(raw) {
+    const m = state.mappings || {};
+    const v = (name) => (m[name] ? raw[m[name]] : undefined);
+    const splits = toIdList(v('Splits'));
+    const bankId = Number(v('BankSplitId')) || 0;
+    return {
+      id: raw.id,
+      datum: v('Datum'),
+      rn: str(v('Rechnungsnummer')),
+      betrag: v('Betrag'),
+      pruefen: !!v('Pruefen'),
+      checked: !!v('Checked'),
+      text: str(v('Buchungstext')),
+      gegenkonto: str(v('Gegenkonto')),
+      splits,
+      bankId,
+      counters: splits.filter((id) => id !== bankId),
+    };
+  }
+
+  // Text, der im Feld Gegenkonto stehen soll.
+  function gkDisplay(tx) {
+    return tx.counters.length === 1 ? tx.gegenkonto : '';
+  }
+
+  function updateCounter() {
+    const total = state.records.length;
+    const idx = state.current ? state.records.findIndex((r) => r.id === state.current.id) : -1;
+    if (idx >= 0) { state.lastIndex = idx; state.lastIndexFor = state.current.id; }
+    els.counter.textContent = `${idx >= 0 ? idx + 1 : '–'} / ${total} offen`;
+  }
+
+  // Zeigt eine Transaktion an. isNew = andere Transaktion als bisher (Eingaben zurücksetzen).
+  function render(tx, isNew) {
+    state.current = tx;
+    els.datum.textContent = formatDate(tx.datum);
+    els.betrag.textContent = formatMoney(tx.betrag);
+    els.betrag.classList.toggle('negative', typeof tx.betrag === 'number' && tx.betrag < 0);
+    els.pruefen.checked = tx.pruefen;
+    els.checked.checked = tx.checked;
+    els.text.textContent = tx.text;
+
+    const multi = tx.counters.length > 1;
+    els.gk.disabled = multi;
+    els.gk.placeholder = multi
+      ? `${tx.counters.length} Gegenkonten – bitte in der Splits-Tabelle bearbeiten`
+      : (tx.counters.length === 1 && !tx.gegenkonto ? '1 Gegenkonto vorhanden – tippen zum Ändern' : 'Konto suchen …');
+
+    if (isNew) {
+      closeList();
+      state.rnDirty = false;
+      state.gkDirty = false;
+      state.selected = null;
+      els.gk.classList.remove('invalid');
+      if (els.status.classList.contains('error')) setStatus('');
+    }
+    if (!state.rnDirty) {
+      state.original.rn = tx.rn;
+      if (els.rn.value !== tx.rn) els.rn.value = tx.rn;
+    }
+    if (!state.gkDirty) {
+      const g = gkDisplay(tx);
+      state.original.gk = g;
+      if (els.gk.value !== g) els.gk.value = g;
+    }
+    updateCounter();
+    showApp();
+    if (isNew) focusDefault();
+  }
+
+  function focusDefault() {
+    if (!document.hasFocus()) return;  // Fokus nicht aus Grist herausziehen
+    const target = els.gk.disabled ? els.rn : els.gk;
+    target.focus();
+    target.select();
+  }
+
+  // ---------------------------------------------------------------------------
+  // Konten und Suche
+  // ---------------------------------------------------------------------------
+
+  async function loadAccounts(force = false) {
+    if (!force && state.accounts.length && Date.now() - state.accountsLoadedAt < ACCOUNTS_MAX_AGE_MS) return;
+    if (state.accountsLoading) return state.accountsLoading;
+    const c = state.config;
+    state.accountsLoading = (async () => {
+      try {
+        const d = await grist.docApi.fetchTable(c.accountsTable);
+        const col = (name) => (name && d[name]) || [];
+        const names = col(c.accountsNameCol), ro = col(c.accountsReadonlyCol),
+          sign = d[c.accountsSignCol], usage = col(c.accountsUsageCol);
+        if (!d[c.accountsNameCol]) throw new UserError(`Spalte „${c.accountsNameCol}“ in „${c.accountsTable}“ nicht gefunden.`);
+        state.accounts = d.id.map((id, i) => {
+          const name = str(names[i]).trim();
+          return {
+            id,
+            name,
+            norm: normStr(name),
+            readonly: !!ro[i],
+            sign: sign ? sign[i] : undefined,
+            usage: toIdList(usage[i]).length,
+          };
+        }).filter((a) => a.name && !a.readonly);
+        state.accountsLoadedAt = Date.now();
+      } catch (e) {
+        setStatus('Konten konnten nicht geladen werden: ' + e.message, 'error');
+      } finally {
+        state.accountsLoading = null;
+      }
+    })();
+    return state.accountsLoading;
+  }
+
+  function byUsage(a, b) {
+    return b.usage - a.usage || a.name.localeCompare(b.name, 'de', { numeric: true });
+  }
+
+  function search(query) {
+    const tokens = normStr(query).split(/\s+/).filter(Boolean);
+    if (!tokens.length) {
+      return { tokens, items: [...state.accounts].sort(byUsage).slice(0, MAX_LIST_ITEMS) };
+    }
+    const scored = [];
+    for (const a of state.accounts) {
+      let score = 0, ok = true;
+      for (const t of tokens) {
+        const pos = a.norm.indexOf(t);
+        if (pos < 0) { ok = false; break; }
+        if (pos === 0) score += 100;                                   // Anfang (Kontonummer)
+        else if (/[\s\-_/.(]/.test(a.norm[pos - 1])) score += 10;      // Wortanfang
+        else score += 1;
+      }
+      if (ok) scored.push({ a, score });
+    }
+    scored.sort((x, y) => y.score - x.score || byUsage(x.a, y.a));
+    return { tokens, items: scored.slice(0, MAX_LIST_ITEMS).map((s) => s.a) };
+  }
+
+  function highlight(name, norm, tokens) {
+    const mask = new Array(name.length).fill(false);
+    for (const t of tokens) {
+      let from = 0, pos;
+      while ((pos = norm.indexOf(t, from)) >= 0) {
+        for (let i = pos; i < pos + t.length; i++) mask[i] = true;
+        from = pos + t.length;
+      }
+    }
+    let out = '', open = false;
+    for (let i = 0; i < name.length; i++) {
+      if (mask[i] && !open) { out += '<mark>'; open = true; }
+      if (!mask[i] && open) { out += '</mark>'; open = false; }
+      out += escapeHtml(name[i]);
+    }
+    return out + (open ? '</mark>' : '');
+  }
+
+  // ---------------------------------------------------------------------------
+  // Dropdown
+  // ---------------------------------------------------------------------------
+
+  function openList(query) {
+    const { tokens, items } = search(query);
+    state.list = { open: true, items, index: items.length ? 0 : -1 };
+    els.list.innerHTML = items.length
+      ? items.map((a, i) => `<li role="option" data-i="${i}" id="gk-opt-${i}">${highlight(a.name, a.norm, tokens)}</li>`).join('')
+      : `<li class="empty">${state.accounts.length ? 'Kein passendes Konto' : 'Konten werden geladen …'}</li>`;
+    els.list.hidden = false;
+    els.gk.setAttribute('aria-expanded', 'true');
+    placeList();
+    markActive();
+  }
+
+  function closeList() {
+    state.list = { open: false, items: [], index: -1 };
+    els.list.hidden = true;
+    els.list.innerHTML = '';
+    els.gk.setAttribute('aria-expanded', 'false');
+    els.gk.removeAttribute('aria-activedescendant');
+  }
+
+  // Öffnet die Liste nach oben, wenn unten zu wenig Platz ist.
+  function placeList() {
+    const r = els.gk.getBoundingClientRect();
+    const below = window.innerHeight - r.bottom - 8;
+    const above = r.top - 8;
+    const up = below < 160 && above > below;
+    els.list.classList.toggle('up', up);
+    els.list.style.maxHeight = Math.max(80, Math.min(320, up ? above : below)) + 'px';
+  }
+
+  function markActive() {
+    const { index } = state.list;
+    els.list.querySelectorAll('li[data-i]').forEach((li) => {
+      const active = Number(li.dataset.i) === index;
+      li.classList.toggle('active', active);
+      li.setAttribute('aria-selected', active ? 'true' : 'false');
+      if (active) {
+        li.scrollIntoView({ block: 'nearest' });
+        els.gk.setAttribute('aria-activedescendant', li.id);
+      }
+    });
+  }
+
+  function moveActive(delta) {
+    const n = state.list.items.length;
+    if (!n) return;
+    state.list.index = (state.list.index + delta + n) % n;
+    markActive();
+  }
+
+  function chooseActive() {
+    const a = state.list.items[state.list.index];
+    if (!a) return false;
+    state.selected = a;
+    state.gkDirty = els.gk.value !== a.name || state.gkDirty;
+    els.gk.value = a.name;
+    els.gk.classList.remove('invalid');
+    closeList();
+    return true;
+  }
+
+  // ---------------------------------------------------------------------------
+  // Speichern
+  // ---------------------------------------------------------------------------
+
+  function isDirty() {
+    return state.rnDirty || state.gkDirty;
+  }
+
+  function snapshot() {
+    return {
+      rnDirty: state.rnDirty,
+      rn: els.rn.value,
+      gkDirty: state.gkDirty,
+      gk: els.gk.value.trim(),
+      selected: state.selected,
+      originalGk: state.original.gk,
+    };
+  }
+
+  // Ermittelt das gewählte Konto. null = keine Änderung am Gegenkonto.
+  function resolveAccount(snap) {
+    if (!snap.gkDirty || !snap.gk || snap.gk === snap.originalGk) return { ok: true, account: null };
+    if (snap.selected && snap.selected.name === snap.gk) return { ok: true, account: snap.selected };
+    const t = normStr(snap.gk);
+    const exact = state.accounts.find((a) => a.norm === t);
+    if (exact) return { ok: true, account: exact };
+    return { ok: false };
+  }
+
+  // Betrag für den Gegen-Split so, dass die Transaktion ausgeglichen ist
+  // (gleiche Rechnung wie die Trigger-Formel _default_Betrag).
+  async function balancedAmount(tx, splitId, account) {
+    const c = state.config;
+    if (typeof account.sign !== 'boolean') return null;
+    const d = await grist.docApi.fetchTable(c.splitsTable);
+    const txCol = d[c.splitsTransactionCol], signed = d[c.splitsSignedAmountCol];
+    if (!txCol || !signed) return null;
+    let sum = 0;
+    d.id.forEach((id, i) => {
+      if (txCol[i] === tx.id && id !== splitId && typeof signed[i] === 'number') sum += signed[i];
+    });
+    const amount = -sum * (account.sign ? 1 : -1);
+    return Math.round(amount * 1e6) / 1e6 + 0;  // +0 macht aus -0 eine 0
+  }
+
+  // Schreibt alle Änderungen einer Transaktion in einem Schritt (ein Rückgängig-Schritt in Grist).
+  // Gibt die Anzahl der Aktionen zurück.
+  async function commit(tx, snap, { strict }) {
+    const c = state.config, m = state.mappings;
+    const actions = [];
+
+    if (snap.rnDirty && snap.rn !== tx.rn) {
+      actions.push(['UpdateRecord', state.txTable, tx.id, { [m.Rechnungsnummer]: snap.rn }]);
+    }
+
+    const res = resolveAccount(snap);
+    if (!res.ok && strict) {
+      throw new UserError(`Konto „${snap.gk}“ nicht gefunden – bitte aus der Liste wählen.`);
+    }
+    if (res.ok && res.account) {
+      if (tx.counters.length === 0) {
+        // Betrag füllt die Trigger-Formel in Splits.
+        actions.push(['AddRecord', c.splitsTable, null, {
+          [c.splitsTransactionCol]: tx.id,
+          [c.splitsAccountCol]: res.account.id,
+        }]);
+      } else if (tx.counters.length === 1) {
+        const splitId = tx.counters[0];
+        const fields = { [c.splitsAccountCol]: res.account.id };
+        try {
+          const amount = await balancedAmount(tx, splitId, res.account);
+          if (amount !== null) fields[c.splitsAmountCol] = amount;
+        } catch (e) { /* Betrag bleibt unverändert */ }
+        actions.push(['UpdateRecord', c.splitsTable, splitId, fields]);
+      }
+      // Mehrere Gegen-Splits: Feld ist gesperrt, hier passiert nichts.
+    }
+
+    if (actions.length) await grist.docApi.applyUserActions(actions);
+    return actions.length;
+  }
+
+  function nextRecord(tx) {
+    const idx = state.records.findIndex((r) => r.id === tx.id);
+    if (idx >= 0) return state.records[idx + 1] || null;
+    // Aktuelle Transaktion ist gerade aus der Liste gefallen: die nachgerückte nehmen.
+    if (state.lastIndexFor === tx.id) return state.records[state.lastIndex] || null;
+    return null;  // Transaktion war nie in der Liste des Widgets (z. B. anders gefiltert)
+  }
+
+  // Enter: speichern und zur nächsten Transaktion.
+  async function submit() {
+    if (state.busy || !state.current) return;
+    if (state.list.open && state.list.index >= 0) chooseActive();
+    else closeList();
+
+    const tx = state.current;
+    const snap = snapshot();
+    const next = nextRecord(tx);
+
+    state.busy = true;
+    let n;
+    try {
+      n = await commit(tx, snap, { strict: true });
+    } catch (e) {
+      state.busy = false;
+      if (e instanceof UserError) {
+        els.gk.classList.add('invalid');
+        els.gk.focus();
+        els.gk.select();
+      }
+      setStatus(e instanceof UserError ? e.message : 'Fehler beim Speichern: ' + e.message, 'error');
+      return;
+    }
+    state.busy = false;
+    if (n) setStatus('Gespeichert ✓', 'ok');
+
+    if (next && next.id !== tx.id) {
+      render(next, true);
+      try {
+        await grist.setCursorPos({ rowId: next.id });
+      } catch (e) { /* Cursor in Grist nicht gesetzt, Widget zeigt trotzdem die nächste */ }
+      focusDefault();
+    } else {
+      state.rnDirty = false;
+      state.gkDirty = false;
+      state.selected = null;
+      const inList = state.records.some((r) => r.id === tx.id) || state.lastIndexFor === tx.id;
+      const where = inList ? 'Ende der Liste' : 'nicht in der Liste des Widgets';
+      setStatus(n ? 'Gespeichert ✓ – ' + where : where[0].toUpperCase() + where.slice(1), 'ok');
+      focusDefault();
+    }
+  }
+
+  // Ungespeicherte Änderungen sichern, wenn der Fokus das Widget verlässt
+  // oder in Grist eine andere Transaktion gewählt wird.
+  async function autosave(tx) {
+    if (!tx || !isDirty() || state.busy) return;
+    const snap = snapshot();
+    state.rnDirty = false;
+    state.gkDirty = false;
+    state.selected = null;
+    try {
+      const n = await commit(tx, snap, { strict: false });
+      if (n) setStatus('Änderungen gespeichert ✓', 'ok');
+      if (state.current && state.current.id === tx.id) {
+        state.original.rn = snap.rn;
+        const res = resolveAccount(snap);
+        if (res.ok && res.account) state.original.gk = res.account.name;
+      }
+    } catch (e) {
+      setStatus('Nicht gespeichert: ' + e.message, 'error');
+    }
+  }
+
+  async function saveToggle(colName, checked, input) {
+    const tx = state.current;
+    if (!tx) return;
+    try {
+      await grist.docApi.applyUserActions([
+        ['UpdateRecord', state.txTable, tx.id, { [state.mappings[colName]]: checked }],
+      ]);
+    } catch (e) {
+      input.checked = !checked;
+      setStatus('Fehler beim Speichern: ' + e.message, 'error');
+    }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Tastatur und Maus
+  // ---------------------------------------------------------------------------
+
+  function onGkKeyDown(e) {
+    switch (e.key) {
+      case 'ArrowDown':
+        e.preventDefault();
+        if (!state.list.open) { loadAccounts(); openList(els.gk.value === state.original.gk ? '' : els.gk.value); }
+        else moveActive(1);
+        break;
+      case 'ArrowUp':
+        e.preventDefault();
+        if (state.list.open) moveActive(-1);
+        break;
+      case 'Enter':
+        e.preventDefault();
+        submit();
+        break;
+      case 'Tab':
+        e.preventDefault();
+        if (state.list.open && state.gkDirty) chooseActive();
+        else closeList();
+        els.rn.focus();
+        els.rn.select();
+        break;
+      case 'Escape':
+        e.preventDefault();
+        if (state.list.open) closeList();
+        else {
+          els.gk.value = state.original.gk;
+          state.gkDirty = false;
+          state.selected = null;
+          els.gk.classList.remove('invalid');
+          els.gk.select();
+        }
+        break;
+    }
+  }
+
+  function onGkInput() {
+    state.gkDirty = els.gk.value.trim() !== state.original.gk;
+    state.selected = null;
+    els.gk.classList.remove('invalid');
+    if (els.status.classList.contains('error')) setStatus('');
+    if (els.gk.value.trim()) {
+      if (!state.accounts.length) loadAccounts().then(() => { if (state.list.open) openList(els.gk.value); });
+      openList(els.gk.value);
+    } else {
+      closeList();
+    }
+  }
+
+  function onRnKeyDown(e) {
+    switch (e.key) {
+      case 'Tab':
+        e.preventDefault();
+        if (!els.gk.disabled) { els.gk.focus(); els.gk.select(); }
+        break;
+      case 'Enter':
+        e.preventDefault();
+        submit();
+        break;
+      case 'Escape':
+        e.preventDefault();
+        els.rn.value = state.original.rn;
+        state.rnDirty = false;
+        els.rn.select();
+        break;
+    }
+  }
+
+  function bindEvents() {
+    els.gk.addEventListener('keydown', onGkKeyDown);
+    els.gk.addEventListener('input', onGkInput);
+    els.gk.addEventListener('focus', () => loadAccounts());
+    els.gk.addEventListener('blur', () => setTimeout(() => { if (document.activeElement !== els.gk) closeList(); }, 0));
+
+    els.rn.addEventListener('keydown', onRnKeyDown);
+    els.rn.addEventListener('input', () => { state.rnDirty = els.rn.value !== state.original.rn; });
+
+    // Klick in die Liste: Konto übernehmen, Fokus bleibt im Feld.
+    els.list.addEventListener('mousedown', (e) => {
+      e.preventDefault();
+      const li = e.target.closest('li[data-i]');
+      if (!li) return;
+      state.list.index = Number(li.dataset.i);
+      chooseActive();
+      els.gk.focus();
+    });
+
+    els.pruefen.addEventListener('change', () => saveToggle('Pruefen', els.pruefen.checked, els.pruefen));
+    els.checked.addEventListener('change', () => saveToggle('Checked', els.checked.checked, els.checked));
+
+    // Klick irgendwo ins Widget (außer auf Bedienelemente): Fokus ins Gegenkonto.
+    els.app.addEventListener('mouseup', (e) => {
+      if (e.target.closest('input, label, li, button')) return;
+      if (window.getSelection && String(window.getSelection())) return;  // Text markieren erlauben
+      focusDefault();
+    });
+
+    // Tab außerhalb der Felder holt den Fokus zurück ins Widget-Feld.
+    document.addEventListener('keydown', (e) => {
+      if (e.key === 'Tab' && e.target !== els.gk && e.target !== els.rn && !els.app.hidden) {
+        e.preventDefault();
+        focusDefault();
+      }
+    });
+
+    // Fokus verlässt das Widget (Klick in Grist): Änderungen sichern.
+    window.addEventListener('blur', () => { closeList(); autosave(state.current); });
+  }
+
+  // ---------------------------------------------------------------------------
+  // Einstellungen
+  // ---------------------------------------------------------------------------
+
+  function showSettings() {
+    const c = state.config;
+    els.settingsForm.innerHTML = CONFIG_FORM.map((f) => f.heading
+      ? `<h3>${escapeHtml(f.heading)}</h3>`
+      : `<label for="cfg-${f.key}">${escapeHtml(f.label)}</label>
+         <input type="text" id="cfg-${f.key}" data-key="${f.key}" value="${escapeHtml(str(c[f.key]))}"
+                placeholder="${escapeHtml(DEFAULT_CONFIG[f.key])}" spellcheck="false">`
+    ).join('');
+    els.app.hidden = true;
+    els.message.hidden = true;
+    els.settings.hidden = false;
+  }
+
+  function hideSettings() {
+    els.settings.hidden = true;
+    if (state.current) showApp();
+    else showMessage('Lade …');
+  }
+
+  function bindSettings() {
+    $('settings-cancel').addEventListener('click', hideSettings);
+    $('settings-reset').addEventListener('click', () => {
+      els.settingsForm.querySelectorAll('input[data-key]').forEach((i) => { i.value = DEFAULT_CONFIG[i.dataset.key]; });
+    });
+    $('settings-save').addEventListener('click', async () => {
+      const opts = {};
+      els.settingsForm.querySelectorAll('input[data-key]').forEach((i) => { opts[i.dataset.key] = i.value.trim(); });
+      try {
+        await grist.setOptions({ config: opts });
+        applyConfig(opts);
+        hideSettings();
+        setStatus('Einstellungen gespeichert ✓', 'ok');
+      } catch (e) {
+        alert('Einstellungen konnten nicht gespeichert werden: ' + e.message);
+      }
+    });
+  }
+
+  function applyConfig(cfg) {
+    const merged = { ...DEFAULT_CONFIG };
+    if (cfg) for (const k of Object.keys(DEFAULT_CONFIG)) if (typeof cfg[k] === 'string') merged[k] = cfg[k];
+    // Leere Werte: nur bei optionalen Spalten erlaubt, sonst Standard.
+    for (const k of Object.keys(merged)) {
+      if (!merged[k] && k !== 'accountsReadonlyCol' && k !== 'accountsSignCol' && k !== 'accountsUsageCol') merged[k] = DEFAULT_CONFIG[k];
+    }
+    state.config = merged;
+    state.txTable = merged.transactionsTable;
+    state.accountsLoadedAt = 0;
+    loadAccounts(true);
+  }
+
+  // ---------------------------------------------------------------------------
+  // Start
+  // ---------------------------------------------------------------------------
+
+  async function main() {
+    bindEvents();
+    bindSettings();
+
+    if (window.top === window && !window.__GRIST_MOCK__) {
+      showMessage('<strong>Dieses Widget läuft nur in Grist.</strong><br>' +
+        'Füge in Grist ein Widget vom Typ „Benutzerdefiniert“ hinzu und trage die URL dieser Seite ein.');
+      return;
+    }
+
+    try {
+      await loadGristApi();
+    } catch (e) {
+      showMessage('<strong>Grist-API nicht erreichbar.</strong><br>' + escapeHtml(e.message));
+      return;
+    }
+
+    grist.ready({
+      requiredAccess: 'full',
+      allowSelectBy: true,
+      columns: COLUMNS,
+      onEditOptions: showSettings,
+    });
+
+    grist.onOptions((options) => {
+      applyConfig(options && options.config);
+    });
+
+    grist.onRecords((rows, mappings) => {
+      state.mappings = mappings || null;
+      if (!mappingsComplete(state.mappings)) {
+        const missing = COLUMNS.filter((c) => !c.optional && !(state.mappings && state.mappings[c.name])).map((c) => c.title);
+        showMessage('<strong>Bitte Spalten zuordnen.</strong><br>Rechts im Grist-Panel (Widget → Spalten) fehlt noch: ' +
+          escapeHtml(missing.join(', ')));
+        return;
+      }
+      state.records = rows.map(toTx);
+      if (!state.records.length) {
+        state.current = null;
+        showMessage('<strong>Keine offenen Transaktionen.</strong> 🎉');
+        return;
+      }
+      if (state.current) {
+        const fresh = state.records.find((r) => r.id === state.current.id);
+        if (fresh) render(fresh, false);
+        else updateCounter();
+        showApp();
+      }
+    }, { includeColumns: 'normal' });
+
+    grist.onRecord((raw, mappings) => {
+      if (!raw) return;
+      if (mappings) state.mappings = mappings;
+      if (!mappingsComplete(state.mappings)) return;
+      const tx = toTx(raw);
+      if (state.busy) return;  // Während des Speicherns steuert submit() die Navigation.
+      if (!state.current || tx.id !== state.current.id) {
+        if (state.current && isDirty()) autosave(state.current);
+        render(tx, true);
+      } else {
+        render(tx, false);
+      }
+    }, { includeColumns: 'normal' });
+  }
+
+  main();
+})();
