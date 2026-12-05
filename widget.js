@@ -95,6 +95,7 @@
     splitsById: new Map(),    // id -> { tx, account, isBank }
     splitsByTx: new Map(),    // Transaktions-ID -> [Split-IDs]
     splitsLoaded: false,
+    splitsLoadedAt: 0,
     splitsLoading: null,
     splitsTimer: null,
     // Eingaben
@@ -109,6 +110,7 @@
     statusTimer: null,
     splitsError: '',
     started: false,
+    pendingWrites: 0,
   };
 
   const $ = (id) => document.getElementById(id);
@@ -305,11 +307,13 @@
   // Quelle 2: zugeordnete Anzeige-Spalte "Gegenkonto".
   function gkDisplay(tx) {
     if (tx.counters.length !== 1) return '';
+    // 1. Live-Wert aus Grist (Spalte "Gegenkonto"), ist immer aktuell
+    const live = tx.gegenkonto.trim();
+    if (live && !/^\d+ Gegenkonten$/.test(live)) return live;
+    // 2. Splits-Cache + Kontenliste
     const split = state.splitsById.get(tx.counters[0]);
     const acc = split && state.allAccountsById.get(split.account);
-    if (acc) return acc.name;
-    if (tx.gegenkonto && !/^\d+ Gegenkonten$/.test(tx.gegenkonto)) return tx.gegenkonto.trim();
-    return '';
+    return acc ? acc.name : '';
   }
 
   function openRecords() {
@@ -485,6 +489,7 @@
         state.splitsById = byId;
         state.splitsByTx = byTx;
         state.splitsLoaded = true;
+        state.splitsLoadedAt = Date.now();
         state.splitsError = '';
         rerenderCurrent();
       } catch (e) {
@@ -653,6 +658,8 @@
   // (gleiche Rechnung wie die Trigger-Formel _default_Betrag).
   async function balancedAmount(tx, splitId, account) {
     if (typeof account.sign !== 'boolean') return null;
+    const known = (id) => { const sp = state.splitsById.get(id); return sp && typeof sp.signed === 'number'; };
+    if (tx.splits.some((id) => id !== splitId && !known(id))) await loadSplits(true);  // selten nötig
     let sum = 0;
     for (const id of tx.splits) {
       if (id === splitId) continue;
@@ -664,14 +671,14 @@
     return Math.round(amount * 1e6) / 1e6 + 0;  // +0 macht aus -0 eine 0
   }
 
-  // Schreibt alle Änderungen einer Transaktion in einem Schritt (ein Rückgängig-Schritt in Grist).
-  // Gibt die Anzahl der Aktionen zurück.
-  async function commit(tx, snap, { strict }) {
+  // Prüft die Eingaben und baut die Grist-Aktionen für eine Transaktion.
+  // Im Normalfall ohne Nachladen: Splits und Bank-Split kommen live von Grist.
+  async function buildActions(tx, snap, { strict }) {
     const c = state.config, m = state.mappings;
     const actions = [];
-    // Vor dem Ändern des Gegenkontos die Splits frisch laden: So wird sicher entschieden,
-    // ob ein neuer Split angelegt oder der vorhandene geändert wird.
-    if (snap.gkDirty) {
+    // Nur wenn Grist die Splits nicht selbst liefert (Zuordnung fehlt) oder der Bank-Split
+    // nicht erkennbar ist, die Splits-Tabelle frisch lesen.
+    if (snap.gkDirty && resolveAccount(snap).account && !(tx.refSplits.length && tx.bankId)) {
       await loadSplits(true);
       if (!state.splitsLoaded) throw new Error('Splits-Tabelle konnte nicht gelesen werden.');
       tx = withSplits(tx, true);
@@ -714,11 +721,45 @@
       }
     }
 
-    if (actions.length) {
-      await grist.docApi.applyUserActions(actions);
-      scheduleSplitsRefresh(0);
-    }
+    return actions;
+  }
+
+  // Schreibt die Aktionen in einem Schritt (ein Rückgängig-Schritt in Grist)
+  // und hält den Splits-Cache ohne Nachladen aktuell.
+  async function applyActions(tx, actions) {
+    if (!actions.length) return 0;
+    const result = await grist.docApi.applyUserActions(actions);
+    const c = state.config;
+    const ret = result && Array.isArray(result.retValues) ? result.retValues : [];
+    let unknown = false;
+    actions.forEach(([type, table, id, fields], i) => {
+      if (table !== c.splitsTable) return;
+      if (type === 'UpdateRecord' && state.splitsById.has(id)) {
+        const sp = state.splitsById.get(id);
+        if (c.splitsAccountCol in fields) sp.account = fields[c.splitsAccountCol];
+        if (c.splitsAmountCol in fields) {
+          const acc = state.allAccountsById.get(sp.account);
+          sp.signed = acc && typeof acc.sign === 'boolean' ? fields[c.splitsAmountCol] * (acc.sign ? 1 : -1) : undefined;
+        }
+      } else if (type === 'AddRecord' && typeof ret[i] === 'number') {
+        state.splitsById.set(ret[i], { tx: tx.id, account: fields[c.splitsAccountCol], isBank: false, signed: undefined });
+        if (!state.splitsByTx.has(tx.id)) state.splitsByTx.set(tx.id, []);
+        state.splitsByTx.get(tx.id).push(ret[i]);
+      } else {
+        unknown = true;
+      }
+    });
+    if (unknown) scheduleSplitsRefresh(3000);  // ruhig im Hintergrund, nicht beim Weitertippen
     return actions.length;
+  }
+
+  async function commit(tx, snap, opts) {
+    return applyActions(tx, await buildActions(tx, snap, opts));
+  }
+
+  function describeTx(tx) {
+    const text = tx.text.length > 30 ? tx.text.slice(0, 30) + '…' : tx.text;
+    return `${formatDate(tx.datum)} ${formatMoney(tx.betrag)} ${text}`.trim();
   }
 
   // direction: +1 = nächste, -1 = vorherige Transaktion
@@ -753,9 +794,9 @@
     const next = neighbourRecord(tx, direction);
 
     state.busy = true;
-    let n;
+    let actions;
     try {
-      n = await commit(tx, snap, { strict: true });
+      actions = await buildActions(tx, snap, { strict: true });   // prüft Konto, Bank-Split usw.
     } catch (e) {
       state.busy = false;
       if (e instanceof UserError) {
@@ -767,14 +808,22 @@
       return;
     }
     state.busy = false;
-    if (n) setStatus('Gespeichert ✓', 'ok');
+    const n = actions.length;
+
+    // Schreiben läuft parallel zum Weiterspringen. Schlägt es fehl, bleibt eine rote Meldung
+    // mit der betroffenen Buchung stehen.
+    if (n) {
+      state.pendingWrites++;
+      applyActions(tx, actions)
+        .then(() => { if (!els.status.classList.contains('error')) setStatus('Gespeichert ✓', 'ok'); })
+        .catch((e) => setStatus(`Nicht gespeichert – ${describeTx(tx)}: ${e.message}`, 'error'))
+        .finally(() => { state.pendingWrites--; });
+    }
 
     if (next && next.id !== tx.id) {
       render(next, true);
-      try {
-        await grist.setCursorPos({ rowId: next.id });
-      } catch (e) { /* Cursor in Grist nicht gesetzt, Widget zeigt trotzdem die nächste */ }
       focusDefault();
+      grist.setCursorPos({ rowId: next.id }).catch(() => { /* Widget zeigt trotzdem die nächste */ });
     } else {
       state.rnDirty = false;
       state.notizDirty = false;
@@ -937,6 +986,11 @@
       }
     });
 
+    // Zurück ins Widget nach längerer Pause: Splits-Cache auffrischen (z. B. nach Änderungen in der Splits-Tabelle).
+    window.addEventListener('focus', () => {
+      if (state.splitsLoaded && Date.now() - state.splitsLoadedAt > 60 * 1000) scheduleSplitsRefresh(300);
+    });
+
     // Fokus verlässt das Widget (Klick in Grist): Änderungen sichern.
     window.addEventListener('blur', () => { closeList(); autosave(state.current); });
   }
@@ -1047,7 +1101,8 @@
         return;
       }
       state.records = rows.map(toTx);
-      if (state.splitsLoaded) scheduleSplitsRefresh(); else loadSplits();
+      if (!state.splitsLoaded) loadSplits();
+      else if (state.current && state.current.splits.some((id) => !state.splitsById.has(id))) scheduleSplitsRefresh(1500);
       if (!state.records.length) {
         state.current = null;
         showMessage('<strong>Keine offenen Transaktionen.</strong> 🎉');

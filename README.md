@@ -62,10 +62,10 @@ Das Repository enthält keine Daten; das Widget liest und schreibt ausschließli
    | Checked | `Checked` |
    | Buchungstext | `Beschreibung` |
    | Notiz | `Notiz` (optional – ohne Zuordnung ist das Feld gesperrt) |
-   | Splits (Referenzliste) | `Splits` (optional, empfohlen) |
-   | Bank-Split-ID | `bank_split_id` (optional, empfohlen) |
+   | Splits (Referenzliste) | `Splits` (optional, empfohlen – schneller) |
+   | Bank-Split-ID | `bank_split_id` (optional, empfohlen – schneller) |
    | Offen (Enter-Reihenfolge) | `Incomplete` (optional, **empfohlen** – siehe Schritt 5) |
-   | Gegenkonto (Anzeige) | `Gegenkonto` (optional) |
+   | Gegenkonto (Anzeige) | `Gegenkonto` (optional, empfohlen – schneller) |
 
    Die optionalen Felder beschleunigen das Widget. Ohne sie liest es die Splits-Tabelle direkt (Bank-Split über `is_bank_split`).
 
@@ -98,7 +98,12 @@ Schreibgeschützte Konten erscheinen nicht in der Auswahl. Die Liste ist nach Tr
 
 *Konfiguration öffnen → Fehlersuche → Diagnose-Infos im Widget anzeigen* blendet unter den Feldern ein, was das Widget über die aktuelle Transaktion weiß: Zuordnungen, Rohwerte der Split-Spalten, gefundene Splits mit Konto und Bank-Kennzeichen, erkanntes Gegenkonto. Ein Screenshot davon zeigt schnell, wo es hakt.
 
-Zur Sicherheit ändert das Widget ein Gegenkonto nur, wenn es den Bank-Split sicher erkannt hat, und liest die Splits vor jedem Ändern des Gegenkontos frisch aus der Tabelle.
+Zur Sicherheit ändert das Widget ein Gegenkonto nur, wenn es den Bank-Split sicher erkannt hat.
+
+### Geschwindigkeit
+
+Mit `Enter` prüft das Widget die Eingabe sofort und springt dann gleich zur nächsten Buchung; das Speichern läuft parallel. Schlägt es auf dem Server fehl, bleibt oben eine rote Meldung mit Datum, Betrag und Buchungstext der betroffenen Buchung stehen.
+Am schnellsten ist es, wenn **Splits (Referenzliste)**, **Bank-Split-ID** und **Gegenkonto (Anzeige)** zugeordnet sind – dann muss das Widget beim Speichern nichts nachladen. Ein Filter beim Widget (z. B. „Incomplete“) verringert außerdem die Datenmenge, die Grist bei jeder Änderung an das Widget schickt.
 
 ## Bekannte Grenzen
 
